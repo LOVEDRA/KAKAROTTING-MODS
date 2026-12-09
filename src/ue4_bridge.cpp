@@ -116,6 +116,19 @@ static bool SafeWriteF32(uintptr_t addr, float val) {
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+
+static bool SafeReadU8(uintptr_t addr, uint8_t* outVal) {
+    if (addr < 0x100000 || addr > 0x7FFFFFFFFFFF) return false;
+    __try { *outVal = *reinterpret_cast<const uint8_t*>(addr); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static bool SafeWriteU8(uintptr_t addr, uint8_t val) {
+    if (addr < 0x100000 || addr > 0x7FFFFFFFFFFF) return false;
+    __try { *reinterpret_cast<uint8_t*>(addr) = val; return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 static bool SafeReadAscii(uintptr_t addr, char* outBuf, int maxLen) {
     if (addr < 0x100000 || addr > 0x7FFFFFFFFFFF) return false;
     __try {
@@ -428,7 +441,7 @@ static void SafeScanInternal() {
 
     g_status.scanned = true;
     int found = (g_status.gWorldAddr ? 1 : 0) + (g_status.gObjectsAddr ? 1 : 0) + (g_status.gNamesAddr ? 1 : 0);
-    g_status.statusMsg = "v9.0 Ready (" + std::to_string(found) + "/3 globals verified)!";
+    g_status.statusMsg = "v9.1 Ready (" + std::to_string(found) + "/3 globals verified)!";
     BootLog::Write(g_status.statusMsg);
 }
 
@@ -441,6 +454,31 @@ static uintptr_t g_defaultGameplayStatics = 0;
 static uintptr_t g_fnSpawnEmitterAttached = 0;
 static uintptr_t g_fnDeactivate           = 0;
 static uintptr_t g_fnSetVisibility        = 0;
+static uintptr_t g_fnActivate             = 0;
+static int32_t   g_seaOffAutoAct          = -1;
+static uintptr_t g_spawnedEnemyFireComp   = 0;
+static uintptr_t g_spawnedEnemyFireActor  = 0;
+
+// Verified AT_Character & ATActGuard offsets from KakarotModMenu_COMPONENTS_scout.log
+static constexpr size_t OFF_CHAR_TARGET_PTR        = 0xC98;
+static constexpr size_t OFF_CHAR_AURA_ACTIVE       = 0xC20;
+static constexpr size_t OFF_CHAR_CUR_ACTION_ID     = 0xAA1;
+static constexpr size_t OFF_CHAR_PREV_ACTION_ID    = 0xAA2;
+static constexpr size_t OFF_CHAR_IGNORE_BREAK_HEAL = 0x9F0;
+static constexpr size_t OFF_GUARD_START_TIME       = 0xB8;
+static constexpr size_t OFF_GUARD_MOMENT_AVOID_ON  = 0xBC;
+static constexpr size_t OFF_GUARD_MOMENT_AVOID_TM  = 0xC0;
+
+struct OrigGuardBackup {
+    uint8_t origMomentOn;
+    float   origMomentTime;
+};
+static std::vector<uintptr_t> g_cachedGuardObjs;
+static std::unordered_map<uintptr_t, OrigGuardBackup> g_origGuardMap;
+static float   g_guardRefreshTimer  = 0.0f;
+static float   g_parryCooldown      = 0.0f;
+static float   g_guardRecentTimer   = 0.0f;
+static uint8_t g_lastPlayerActionId = 0;
 static int       g_processEventIdx        = -1;
 
 // Reflected SpawnEmitterAttached parameter offsets
@@ -605,6 +643,8 @@ static void ResolveUE4ReflectionOffsets() {
                 g_fnDeactivate = obj;
             } else if (nm == "SetVisibility" && onm == "SceneComponent") {
                 g_fnSetVisibility = obj;
+            } else if (nm == "Activate" && onm == "ActorComponent") {
+                g_fnActivate = obj;
             }
         }
 
@@ -649,6 +689,7 @@ static void ResolveUE4ReflectionOffsets() {
             else if (nm == "Scale")            { g_seaOffScale    = off44; }
             else if (nm == "LocationType")     { g_seaOffLocType  = off44; }
             else if (nm == "bAutoDestroy")     { g_seaOffAutoDest = off44; }
+            else if (nm == "bAutoActivate")    { g_seaOffAutoAct  = off44; }
             else if (nm == "ReturnValue")      { g_seaOffReturn   = off44; g_seaParmsSize = off44 + 8; }
         }
     });
@@ -845,20 +886,60 @@ static void RefreshAuraCache() {
 }
 
 // ==================== v9.0 LIVE DUAL-AURA FIRE SPAWNER ====================
-static void DespawnCurrentFireAura() {
-    if (g_spawnedFireComp && g_processEventIdx >= 0) {
+static void DespawnSingleFireComp(uintptr_t& comp) {
+    if (comp && g_processEventIdx >= 0) {
         if (g_fnDeactivate) {
             uint8_t emptyParms[16]{};
-            SafeCallProcessEventPOD(g_spawnedFireComp, g_fnDeactivate, emptyParms, g_processEventIdx);
+            SafeCallProcessEventPOD(comp, g_fnDeactivate, emptyParms, g_processEventIdx);
         }
         if (g_fnSetVisibility) {
             struct { bool bNewVis; bool bPropagate; } visParms = { false, true };
-            SafeCallProcessEventPOD(g_spawnedFireComp, g_fnSetVisibility, &visParms, g_processEventIdx);
+            SafeCallProcessEventPOD(comp, g_fnSetVisibility, &visParms, g_processEventIdx);
         }
     }
-    g_spawnedFireComp = 0;
+    comp = 0;
+}
+
+static void DespawnCurrentFireAura() {
+    DespawnSingleFireComp(g_spawnedFireComp);
+    DespawnSingleFireComp(g_spawnedEnemyFireComp);
     g_spawnedFirePawn = 0;
+    g_spawnedEnemyFireActor = 0;
     g_spawnedFireStyle = -1;
+    g_modState.liveFire.liveStatus = "OFF";
+}
+
+static uintptr_t SpawnFireOnActorMesh(uintptr_t actor, uintptr_t psObj, float sc) {
+    uintptr_t meshComp = 0;
+    if (!actor || !psObj || !SafeReadPtr(actor + g_charMeshOff, &meshComp) || !FastValidPtr(meshComp)) return 0;
+
+    uint8_t parms[128]{};
+    *reinterpret_cast<uintptr_t*>(parms + g_seaOffTemplate) = psObj;
+    *reinterpret_cast<uintptr_t*>(parms + g_seaOffAttach)   = meshComp;
+    float* scPtr = reinterpret_cast<float*>(parms + g_seaOffScale);
+    scPtr[0] = sc; scPtr[1] = sc; scPtr[2] = sc;
+    parms[g_seaOffLocType]  = 0; // KeepRelativeOffset
+    parms[g_seaOffAutoDest] = 0; // false (stay alive!)
+    if (g_seaOffAutoAct >= 0 && g_seaOffAutoAct < 120) {
+        parms[g_seaOffAutoAct] = 1; // bAutoActivate = true!
+    }
+
+    if (!SafeCallProcessEventPOD(g_defaultGameplayStatics, g_fnSpawnEmitterAttached, parms, g_processEventIdx)) {
+        return 0;
+    }
+    uintptr_t retComp = *reinterpret_cast<uintptr_t*>(parms + g_seaOffReturn);
+    if (!FastValidPtr(retComp)) return 0;
+
+    // Explicitly Activate(true) & SetVisibility(true, true) so the fire aura immediately renders!
+    if (g_fnActivate) {
+        struct { bool bReset; } actParms = { true };
+        SafeCallProcessEventPOD(retComp, g_fnActivate, &actParms, g_processEventIdx);
+    }
+    if (g_fnSetVisibility) {
+        struct { bool bNewVis; bool bPropagate; } visParms = { true, true };
+        SafeCallProcessEventPOD(retComp, g_fnSetVisibility, &visParms, g_processEventIdx);
+    }
+    return retComp;
 }
 
 static void RefreshFireColorCache() {
@@ -940,28 +1021,29 @@ static void UpdateLiveFireAura(float deltaSec) {
         });
         if (!chosenPS) { chosenPS = fallbackPS; chosenName = fallbackName; }
 
-        uintptr_t meshComp = 0;
-        if (chosenPS && SafeReadPtr(g_playerPawn + g_charMeshOff, &meshComp) && FastValidPtr(meshComp)) {
-            uint8_t parms[128]{};
-            *reinterpret_cast<uintptr_t*>(parms + g_seaOffTemplate) = chosenPS;
-            *reinterpret_cast<uintptr_t*>(parms + g_seaOffAttach)   = meshComp;
-            float sc = g_modState.liveFire.scale;
-            float* scPtr = reinterpret_cast<float*>(parms + g_seaOffScale);
-            scPtr[0] = sc; scPtr[1] = sc; scPtr[2] = sc;
-            parms[g_seaOffLocType]  = 0; // KeepRelativeOffset
-            parms[g_seaOffAutoDest] = 0; // false (stay alive!)
-
-            if (SafeCallProcessEventPOD(g_defaultGameplayStatics, g_fnSpawnEmitterAttached, parms, g_processEventIdx)) {
-                uintptr_t retComp = *reinterpret_cast<uintptr_t*>(parms + g_seaOffReturn);
-                if (FastValidPtr(retComp)) {
-                    g_spawnedFireComp   = retComp;
-                    g_spawnedFirePawn   = g_playerPawn;
-                    g_spawnedFireStyle  = wantIdx;
-                    g_spawnedFirePsName = chosenName;
-                    RefreshFireColorCache();
-                    BootLog::Write("Live Fire Aura spawned: " + chosenName);
+        if (chosenPS) {
+            uintptr_t retComp = SpawnFireOnActorMesh(g_playerPawn, chosenPS, g_modState.liveFire.scale);
+            if (retComp) {
+                g_spawnedFireComp   = retComp;
+                g_spawnedFirePawn   = g_playerPawn;
+                g_spawnedFireStyle  = wantIdx;
+                g_spawnedFirePsName = chosenName;
+                SafeWriteU8(g_playerPawn + OFF_CHAR_AURA_ACTIVE, 1);
+                RefreshFireColorCache();
+                g_modState.liveFire.liveStatus = "ACTIVE (" + chosenName + ")";
+                BootLog::Write("Live Fire Aura spawned & activated: " + chosenName);
+            } else {
+                g_modState.liveFire.liveStatus = "Spawn failed (enter battle / try another style)";
+            }
+            if (g_modState.liveFire.spawnOnEnemy) {
+                uintptr_t targetEnemy = 0;
+                if (SafeReadPtr(g_playerPawn + OFF_CHAR_TARGET_PTR, &targetEnemy) && FastValidPtr(targetEnemy) && targetEnemy != g_playerPawn) {
+                    g_spawnedEnemyFireComp = SpawnFireOnActorMesh(targetEnemy, chosenPS, g_modState.liveFire.scale);
+                    g_spawnedEnemyFireActor = targetEnemy;
                 }
             }
+        } else {
+            g_modState.liveFire.liveStatus = "No fire ParticleSystem loaded in this map yet";
         }
     }
 
@@ -1124,7 +1206,11 @@ static void RefreshBuffTableBreakRows() {
 }
 
 static void UpdateBreakMultiplier(float deltaSec) {
-    bool active = (std::fabs(g_modState.breakDamageMult - 1.0f) > 0.01f);
+    float effMult = g_modState.breakDamageMult;
+    if (g_modState.parry.enabled && g_modState.parry.activeStunLeft > 0.0f) {
+        effMult *= g_modState.parry.parryStunMult;
+    }
+    bool active = (std::fabs(effMult - 1.0f) > 0.01f);
     if (!active && std::fabs(g_lastBreakMult - 1.0f) <= 0.01f) return;
 
     g_buffRefreshTimer -= deltaSec;
@@ -1133,9 +1219,9 @@ static void UpdateBreakMultiplier(float deltaSec) {
         RefreshBuffTableBreakRows();
     }
     for (const auto& br : g_cachedBreakRows) {
-        SafeWriteF32(br.floatAddr, br.origVal * g_modState.breakDamageMult);
+        SafeWriteF32(br.floatAddr, br.origVal * effMult);
     }
-    g_lastBreakMult = g_modState.breakDamageMult;
+    g_lastBreakMult = effMult;
 }
 
 // ==================== COMBAT MONTAGES (FIXED FOR VANILLA + LIKE A DRAGON!) ====================
@@ -1226,11 +1312,123 @@ static void PollR3SlowMoToggle() {
     g_prevR3Down = r3Down;
 }
 
+
+// ==================== v9.1 NATIVE PERFECT BLOCK / PARRY SYSTEM ====================
+static void RefreshGuardObjects() {
+    g_cachedGuardObjs.clear();
+    if (!g_status.gObjectsAddr || !g_status.gNamesAddr) return;
+    ForEachUObject([&](uintptr_t obj) {
+        std::string cls = GetUObjectClassName(obj);
+        if (cls == "ATActGuard" || cls == "ATActGroundBattleGuard") {
+            if (g_origGuardMap.find(obj) == g_origGuardMap.end()) {
+                uint8_t on = 0; float tm = 0.0f;
+                if (SafeReadU8(obj + OFF_GUARD_MOMENT_AVOID_ON, &on) && SafeReadF32(obj + OFF_GUARD_MOMENT_AVOID_TM, &tm)) {
+                    g_origGuardMap[obj] = { on, tm };
+                }
+            }
+            g_cachedGuardObjs.push_back(obj);
+        }
+    });
+    g_modState.parry.patchedGuardCount = static_cast<int>(g_cachedGuardObjs.size());
+}
+
+static void UpdatePerfectParry(float deltaSec) {
+    if (g_parryCooldown > 0.0f) g_parryCooldown -= deltaSec;
+    if (g_guardRecentTimer > 0.0f) g_guardRecentTimer -= deltaSec;
+    if (g_modState.parry.activeSlowMoLeft > 0.0f) {
+        g_modState.parry.activeSlowMoLeft -= deltaSec;
+        if (g_modState.parry.activeSlowMoLeft < 0.0f) g_modState.parry.activeSlowMoLeft = 0.0f;
+    }
+    if (g_modState.parry.activeStunLeft > 0.0f) {
+        g_modState.parry.activeStunLeft -= deltaSec;
+        if (g_modState.parry.activeStunLeft < 0.0f) g_modState.parry.activeStunLeft = 0.0f;
+    }
+
+    g_guardRefreshTimer -= deltaSec;
+    if (g_cachedGuardObjs.empty() || g_guardRefreshTimer <= 0.0f) {
+        g_guardRefreshTimer = 2.5f;
+        RefreshGuardObjects();
+    }
+
+    // 1) Patch native ATActGuard MomentAvoid fields (Zero-Stagger, Zero-Damage, Grab & Unblockable Safe!)
+    static bool wasParryEnabled = false;
+    if (g_modState.parry.enabled) {
+        wasParryEnabled = true;
+        for (uintptr_t gObj : g_cachedGuardObjs) {
+            SafeWriteU8(gObj + OFF_GUARD_MOMENT_AVOID_ON, 1);
+            SafeWriteF32(gObj + OFF_GUARD_MOMENT_AVOID_TM, g_modState.parry.parryWindowSec);
+        }
+    } else if (wasParryEnabled) {
+        wasParryEnabled = false;
+        for (const auto& kv : g_origGuardMap) {
+            SafeWriteU8(kv.first + OFF_GUARD_MOMENT_AVOID_ON, kv.second.origMomentOn);
+            SafeWriteF32(kv.first + OFF_GUARD_MOMENT_AVOID_TM, kv.second.origMomentTime);
+        }
+        return;
+    } else {
+        return;
+    }
+
+    // 2) Detect Guard Press (LT / L2 / LB / L1) & Native MomentAvoid Parry Trigger on PlayerPawn
+    bool guardBtnDown = false;
+    for (DWORD i = 0; i < 4; ++i) {
+        XINPUT_STATE xs{};
+        if (XInputProxy::GetStateDirect(i, &xs) == ERROR_SUCCESS) {
+            if (xs.Gamepad.bLeftTrigger > 45 || (xs.Gamepad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER)) {
+                guardBtnDown = true;
+                break;
+            }
+        }
+    }
+    if (guardBtnDown) {
+        g_guardRecentTimer = g_modState.parry.parryWindowSec + 0.25f;
+    }
+
+    if (g_playerPawn) {
+        uint8_t curAct = 0;
+        if (SafeReadU8(g_playerPawn + OFF_CHAR_CUR_ACTION_ID, &curAct)) {
+            // If Guard was just pressed within the Parry Window and the character snapped into a new counter/avoid action
+            if (g_guardRecentTimer > 0.0f && g_parryCooldown <= 0.0f &&
+                curAct != g_lastPlayerActionId && g_lastPlayerActionId != 0) {
+                // Check if any guard object had an active GuardStartTime > 0
+                bool guardWasActive = false;
+                for (uintptr_t gObj : g_cachedGuardObjs) {
+                    float gst = 0.0f;
+                    if (SafeReadF32(gObj + OFF_GUARD_START_TIME, &gst) && gst > 0.001f && gst <= g_modState.parry.parryWindowSec + 0.15f) {
+                        guardWasActive = true;
+                        break;
+                    }
+                }
+                if (guardWasActive) {
+                    g_parryCooldown = 0.65f;
+                    if (g_modState.parry.parrySlowMo) {
+                        g_modState.parry.activeSlowMoLeft = g_modState.parry.parrySlowMoDur;
+                    }
+                    g_modState.parry.activeStunLeft = g_modState.parry.parryStunDur;
+                }
+            }
+            g_lastPlayerActionId = curAct;
+        }
+
+        // Keep locked-on enemy's Break Gauge from healing during our Parry Stun-Counter window!
+        uintptr_t targetEnemy = 0;
+        if (SafeReadPtr(g_playerPawn + OFF_CHAR_TARGET_PTR, &targetEnemy) && FastValidPtr(targetEnemy) && targetEnemy != g_playerPawn) {
+            if (g_modState.parry.activeStunLeft > 0.0f) {
+                SafeWriteU8(targetEnemy + OFF_CHAR_IGNORE_BREAK_HEAL, 1);
+            } else {
+                SafeWriteU8(targetEnemy + OFF_CHAR_IGNORE_BREAK_HEAL, 0);
+            }
+        }
+    }
+}
+
 static void UpdateSlowMoAndCombat(float deltaSec) {
     PollR3SlowMoToggle();
 
     static bool wasSlowMo = false;
-    if ((g_modState.slowMoEnabled || wasSlowMo) && g_status.gWorldAddr) {
+    bool parryBurst = (g_modState.parry.enabled && g_modState.parry.parrySlowMo && g_modState.parry.activeSlowMoLeft > 0.0f);
+    bool wantSlowMo = (g_modState.slowMoEnabled || parryBurst);
+    if ((wantSlowMo || wasSlowMo) && g_status.gWorldAddr) {
         uintptr_t uworld = 0;
         if (SafeReadPtr(g_status.gWorldAddr, &uworld) && FastValidPtr(uworld)) {
             if (uworld != g_cachedWorld || !g_cachedWorldSettings || !g_timeDilationOff) {
@@ -1238,10 +1436,12 @@ static void UpdateSlowMoAndCombat(float deltaSec) {
                 if (g_slowMoCheckTimer <= 0.0f) { g_slowMoCheckTimer = 0.5f; FindWorldSettingsNow(uworld); }
             }
             if (g_cachedWorldSettings && g_timeDilationOff) {
-                if (g_modState.slowMoEnabled) {
-                    SafeWriteF32(g_cachedWorldSettings + g_timeDilationOff, g_modState.slowMoScale);
+                if (wantSlowMo) {
+                    float wScale = parryBurst ? g_modState.parry.parrySlowMoScale : g_modState.slowMoScale;
+                    float pScale = parryBurst ? g_modState.parry.parryPlayerSpeed : g_modState.slowMoPlayerScale;
+                    SafeWriteF32(g_cachedWorldSettings + g_timeDilationOff, wScale);
                     if (g_playerPawn && g_customTimeDilOff) {
-                        SafeWriteF32(g_playerPawn + g_customTimeDilOff, g_modState.slowMoPlayerScale);
+                        SafeWriteF32(g_playerPawn + g_customTimeDilOff, pScale);
                     }
                     wasSlowMo = true;
                 } else if (wasSlowMo) {
@@ -1299,7 +1499,7 @@ void DumpScoutLog(const std::string& logPath) {
 
     std::ofstream out(logPath);
     if (!out) return;
-    out << "=== Kakarot Mod Menu UE4.21 Scout Log (v9.0) ===\n";
+    out << "=== Kakarot Mod Menu UE4.21 Scout Log (v9.1) ===\n";
     out << std::hex << std::uppercase;
     out << "ModuleBase      : 0x" << g_status.moduleBase << "\n";
     out << "GWorld          : 0x" << g_status.gWorldAddr << "\n";
@@ -1382,7 +1582,7 @@ void TickRuntime(float deltaSec, float totalSec) {
             g_gnamesRetryTimer = 1.5f;
             if (ScanDataSectionForGNames()) {
                 int found = (g_status.gWorldAddr ? 1 : 0) + (g_status.gObjectsAddr ? 1 : 0) + (g_status.gNamesAddr ? 1 : 0);
-                g_status.statusMsg = "v9.0 Ready (" + std::to_string(found) + "/3 globals verified)!";
+                g_status.statusMsg = "v9.1 Ready (" + std::to_string(found) + "/3 globals verified)!";
                 BootLog::Write("Late GNames lock succeeded! " + g_status.statusMsg);
                 g_modState.cacheDirty = true;
             }
@@ -1441,6 +1641,7 @@ void TickRuntime(float deltaSec, float totalSec) {
         DetectActivePlayerPawn();
     }
 
+    UpdatePerfectParry(deltaSec);
     UpdateSlowMoAndCombat(deltaSec);
     UpdateLiveFireAura(deltaSec);
     UpdateOutfitStudio(deltaSec);

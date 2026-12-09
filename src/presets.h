@@ -65,10 +65,26 @@ struct LiveFireConfig {
     int   styleIndex     = 0;     // 0..6 verified looping fire/surge PS assets
     float coreRgb[3]     = { 0.96f, 0.98f, 1.00f }; // Default: Ultra Instinct Silver-White
     float outerRgb[3]    = { 0.62f, 0.82f, 1.00f };
-    float intensity      = 1.85f;
+    float intensity      = 2.10f;
     float scale          = 1.00f;
     bool  syncColorShift = false; // Sync with currently selected AuraPreset's color-shift mode
+    bool  spawnOnEnemy   = false; // Also attach a Fire Aura to locked-on enemy!
     bool  dirtyRespawn   = false;
+    std::string liveStatus = "OFF";
+};
+
+struct PerfectParryConfig {
+    bool  enabled           = true;  // Native ATActGuard MomentAvoid Perfect Parry!
+    float parryWindowSec    = 0.28f; // MomentAvoidTime window (0.10s - 0.50s)
+    bool  parrySlowMo       = true;  // Trigger brief Perfect-Dodge-style Slow-Mo on parry
+    float parrySlowMoScale  = 0.22f; // World speed during parry slow-mo
+    float parryPlayerSpeed  = 2.20f; // Your speed during parry slow-mo
+    float parrySlowMoDur    = 0.45f; // Duration of parry slow-mo burst (sec)
+    float parryStunMult     = 4.00f; // Counter-hit Stun / Break multiplier after parry (1.0x - 10.0x)
+    float parryStunDur      = 2.50f; // How long the counter stun boost lasts (sec)
+    int   patchedGuardCount = 0;
+    float activeSlowMoLeft  = 0.0f;
+    float activeStunLeft    = 0.0f;
 };
 
 struct OutfitPartConfig {
@@ -95,10 +111,11 @@ struct ModState {
     float dodgeSpeedScale    = 1.00f; // Dodge / Flash-Step montage speed (0.50x - 2.50x)
     float moveSpeedScale     = 1.00f; // General Movement / Fly speed (0.50x - 2.50x)
 
-    // === v9.0 Combat & Difficulty Multipliers ===
+    // === v9.0/v9.1 Combat, Parry & Difficulty ===
     float breakDamageMult    = 1.00f; // Live BuffTable Break/Stun damage multiplier (0.50x - 10.00x)
+    PerfectParryConfig parry;
 
-    // === v9.0 Live Dual-Aura Fire Spawner ===
+    // === v9.1 Live Dual-Aura Fire Spawner ===
     LiveFireConfig liveFire;
 
     // === v9.0 Outfit / Attire Color Studio ===
