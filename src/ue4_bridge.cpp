@@ -7,13 +7,23 @@
 #include <iomanip>
 #include <vector>
 #include <cstring>
+#include <cmath>
 
 static UE4ScanStatus g_status;
 static uintptr_t g_gobjectsPtr = 0;
 static uintptr_t g_gobjectsNum = 0;
+static bool      g_gnamesIsInline     = false; // false = *gNamesAddr -> TNameEntryArray*; true = gNamesAddr IS TNameEntryArray
+static int       g_fnameStrOffset     = 0x10;
 static int       g_fobjectClassOffset = 0x10;
 static int       g_fobjectNameOffset  = 0x18;
 static int       g_fobjectOuterOffset = 0x20;
+static uintptr_t g_cachedWorldSettings = 0;
+static size_t    g_timeDilationOff     = 0;
+static int       g_montagesPatched     = 0;
+
+// Verified v2.1.2 RVAs directly from KakarotModMenu_scout.log!
+static constexpr uintptr_t KAKAROT_V212_GWORLD_RVA   = 0x566CEB8;
+static constexpr uintptr_t KAKAROT_V212_GOBJECTS_RVA = 0x55759F0;
 
 static bool IsReadablePtr(uintptr_t addr, size_t len = 8) {
     if (addr < 0x10000 || addr > 0x7FFFFFFFFFFF) return false;
@@ -27,23 +37,25 @@ static bool IsReadablePtr(uintptr_t addr, size_t len = 8) {
     return (addr + len) <= (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
 }
 
-// === POD-only SEH helpers (zero C++ object unwinding -> zero MSVC C2712) ===
+// === POD-only SEH helpers (zero MSVC C2712) ===
 static bool SafeReadPtr(uintptr_t addr, uintptr_t* outVal) {
-    __try {
-        *outVal = *reinterpret_cast<const uintptr_t*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    __try { *outVal = *reinterpret_cast<const uintptr_t*>(addr); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 static bool SafeReadI32(uintptr_t addr, int32_t* outVal) {
-    __try {
-        *outVal = *reinterpret_cast<const int32_t*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    __try { *outVal = *reinterpret_cast<const int32_t*>(addr); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static bool SafeReadF32(uintptr_t addr, float* outVal) {
+    __try { *outVal = *reinterpret_cast<const float*>(addr); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static bool SafeWriteF32(uintptr_t addr, float val) {
+    __try { *reinterpret_cast<float*>(addr) = val; return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 static bool SafeReadAscii(uintptr_t addr, char* outBuf, int maxLen) {
@@ -62,6 +74,12 @@ static bool SafeReadAscii(uintptr_t addr, char* outBuf, int maxLen) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+static bool SafeStrEq(uintptr_t addr, const char* expected) {
+    char buf[32]{};
+    if (!SafeReadAscii(addr, buf, sizeof(buf))) return false;
+    return (strcmp(buf, expected) == 0);
 }
 
 static int SafePatchColorModulePOD(uintptr_t modObj, const float core[3], const float outer[3], float intensity) {
@@ -99,56 +117,39 @@ static int SafePatchColorModulePOD(uintptr_t modObj, const float core[3], const 
     return patched;
 }
 
-static uintptr_t FindPattern(uintptr_t base, size_t size, const uint8_t* pat, const char* mask, size_t startOff = 0) {
-    size_t len = strlen(mask);
-    if (size < len || startOff + len > size) return 0;
-    const uint8_t* data = reinterpret_cast<const uint8_t*>(base);
-    for (size_t i = startOff; i <= size - len; ++i) {
-        bool ok = true;
-        for (size_t j = 0; j < len; ++j) {
-            if (mask[j] != '?' && data[i + j] != pat[j]) {
-                ok = false;
-                break;
-            }
+static bool TestChunk0ForGNames(uintptr_t chunk0, int* outStrOff) {
+    if (chunk0 < 0x10000000 || !IsReadablePtr(chunk0, 0x20)) return false;
+    uintptr_t e0 = 0, e1 = 0;
+    if (!SafeReadPtr(chunk0, &e0) || !SafeReadPtr(chunk0 + 8, &e1)) return false;
+    if (e0 < 0x10000000 || e1 < 0x10000000 || !IsReadablePtr(e0, 0x28) || !IsReadablePtr(e1, 0x28)) return false;
+    const int strOffs[] = { 0x10, 0x0C, 0x14, 0x18, 0x08 };
+    for (int so : strOffs) {
+        if (SafeStrEq(e0 + so, "None") && SafeStrEq(e1 + so, "ByteProperty")) {
+            *outStrOff = so;
+            return true;
         }
-        if (ok) return base + i;
     }
-    return 0;
-}
-
-static uintptr_t ResolveRip(uintptr_t instrAddr, int dispOff, int instrLen) {
-    if (!instrAddr || !IsReadablePtr(instrAddr + dispOff, 4)) return 0;
-    int32_t rel = 0;
-    if (!SafeReadI32(instrAddr + dispOff, &rel)) return 0;
-    return instrAddr + instrLen + rel;
+    return false;
 }
 
 static std::string ReadFName(int32_t nameIdx) {
     if (!g_status.gNamesAddr || nameIdx < 0 || nameIdx > 2000000) return "";
-    uintptr_t gnamesPtr = 0;
-    if (!SafeReadPtr(g_status.gNamesAddr, &gnamesPtr) || !IsReadablePtr(gnamesPtr, 0x100)) return "";
+    uintptr_t arrayAddr = g_status.gNamesAddr;
+    if (!g_gnamesIsInline) {
+        if (!SafeReadPtr(g_status.gNamesAddr, &arrayAddr) || !IsReadablePtr(arrayAddr, 0x40)) return "";
+    }
     int chunkIdx = nameIdx / 16384;
     int withinIdx = nameIdx % 16384;
     if (chunkIdx < 0 || chunkIdx >= 128) return "";
     uintptr_t chunkPtr = 0;
-    if (!SafeReadPtr(gnamesPtr + static_cast<size_t>(chunkIdx) * 8, &chunkPtr)) return "";
+    if (!SafeReadPtr(arrayAddr + static_cast<size_t>(chunkIdx) * 8, &chunkPtr)) return "";
     if (!IsReadablePtr(chunkPtr + static_cast<size_t>(withinIdx) * 8, 8)) return "";
     uintptr_t entryPtr = 0;
     if (!SafeReadPtr(chunkPtr + static_cast<size_t>(withinIdx) * 8, &entryPtr)) return "";
-    if (!IsReadablePtr(entryPtr + 0x10, 32)) return "";
+    if (!IsReadablePtr(entryPtr + g_fnameStrOffset, 32)) return "";
     char buf[128]{};
-    if (!SafeReadAscii(entryPtr + 0x10, buf, sizeof(buf))) return "";
+    if (!SafeReadAscii(entryPtr + g_fnameStrOffset, buf, sizeof(buf))) return "";
     return std::string(buf);
-}
-
-static bool VerifyGNamesCandidate(uintptr_t addr) {
-    if (!IsReadablePtr(addr, 8)) return false;
-    uintptr_t old = g_status.gNamesAddr;
-    g_status.gNamesAddr = addr;
-    std::string n0 = ReadFName(0);
-    std::string n1 = ReadFName(1);
-    g_status.gNamesAddr = old;
-    return (n0 == "None" && (n1 == "ByteProperty" || n1 == "IntProperty" || n1.size() > 2));
 }
 
 static std::string GetUObjectName(uintptr_t obj) {
@@ -172,43 +173,45 @@ static uintptr_t GetUObjectOuter(uintptr_t obj) {
     return outer;
 }
 
-static bool VerifyGObjectsCandidate(uintptr_t objectsFieldAddr) {
-    if (!IsReadablePtr(objectsFieldAddr, 0x20)) return false;
-    uintptr_t chunks = 0, chunk0 = 0, obj0 = 0;
-    int32_t maxEl = 0, numEl = 0, numCh = 0;
-    if (!SafeReadPtr(objectsFieldAddr, &chunks)) return false;
-    if (!SafeReadI32(objectsFieldAddr + 0x10, &maxEl)) return false;
-    if (!SafeReadI32(objectsFieldAddr + 0x14, &numEl)) return false;
-    if (!SafeReadI32(objectsFieldAddr + 0x1C, &numCh)) return false;
-    if (!IsReadablePtr(chunks, 8)) return false;
-    if (numEl < 5000 || numEl > 2500000 || maxEl < numEl || numCh < 1 || numCh > 128) return false;
-    if (!SafeReadPtr(chunks, &chunk0) || !IsReadablePtr(chunk0, 0x30)) return false;
-    if (!SafeReadPtr(chunk0, &obj0) || !IsReadablePtr(obj0, 0x28)) return false;
-    return true;
-}
+static void ScanDataSectionForGNames() {
+    uintptr_t base = g_status.moduleBase;
+    if (!base) return;
 
-static uintptr_t FindStringXref(uintptr_t base, size_t size, const wchar_t* wstr) {
-    size_t wlen = wcslen(wstr);
-    size_t blen = (wlen + 1) * 2;
-    const uint8_t* target = reinterpret_cast<const uint8_t*>(wstr);
-    const uint8_t* data = reinterpret_cast<const uint8_t*>(base);
-    uintptr_t strAddr = 0;
-    for (size_t i = 0; i + blen < size; i += 2) {
-        if (memcmp(data + i, target, blen) == 0) {
-            strAddr = base + i;
-            break;
-        }
-    }
-    if (!strAddr) return 0;
-    for (size_t i = 0; i + 7 < size; ++i) {
-        if ((data[i] == 0x48 || data[i] == 0x4C) && data[i + 1] == 0x8D && (data[i + 2] & 0xC7) == 0x05) {
-            int32_t disp = *reinterpret_cast<const int32_t*>(data + i + 3);
-            if (base + i + 7 + disp == strAddr) {
-                return base + i;
+    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    auto* nt  = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    auto* sec = IMAGE_FIRST_SECTION(nt);
+
+    for (WORD s = 0; s < nt->FileHeader.NumberOfSections; ++s) {
+        if ((sec[s].Characteristics & IMAGE_SCN_MEM_WRITE) == 0) continue;
+        uintptr_t secStart = base + sec[s].VirtualAddress;
+        size_t    secSize  = sec[s].Misc.VirtualSize;
+        if (secSize < 0x1000) continue;
+
+        for (size_t off = 0; off + 0x18 <= secSize; off += 8) {
+            uintptr_t addr = secStart + off;
+            uintptr_t ptr = 0;
+            if (!SafeReadPtr(addr, &ptr) || ptr < 0x10000000) continue;
+
+            // Case 1: Inline TNameEntryArray (addr holds Chunks[0] directly)
+            int so = 0;
+            if (TestChunk0ForGNames(ptr, &so)) {
+                g_status.gNamesAddr = addr;
+                g_gnamesIsInline = true;
+                g_fnameStrOffset = so;
+                return;
+            }
+            // Case 2: Pointer to TNameEntryArray (*addr -> Chunks[0])
+            if (IsReadablePtr(ptr, 0x10)) {
+                uintptr_t chunk0 = 0;
+                if (SafeReadPtr(ptr, &chunk0) && TestChunk0ForGNames(chunk0, &so)) {
+                    g_status.gNamesAddr = addr;
+                    g_gnamesIsInline = false;
+                    g_fnameStrOffset = so;
+                    return;
+                }
             }
         }
     }
-    return 0;
 }
 
 static void SafeScanInternal() {
@@ -220,89 +223,22 @@ static void SafeScanInternal() {
     g_status.moduleBase = reinterpret_cast<uintptr_t>(mi.lpBaseOfDll);
     g_status.moduleSize = static_cast<size_t>(mi.SizeOfImage);
 
-    struct Sig { const uint8_t* pat; const char* mask; int disp; int len; };
-
-    // 1) GNames
-    const uint8_t gn1[] = { 0x48, 0x8B, 0x05, 0,0,0,0, 0x48, 0x85, 0xC0, 0x75, 0x5F };
-    const uint8_t gn2[] = { 0x48, 0x89, 0x1D, 0,0,0,0, 0x48, 0x8B, 0x5C, 0x24, 0x20 };
-    const uint8_t gn3[] = { 0x48, 0x8B, 0x05, 0,0,0,0, 0x48, 0x85, 0xC0, 0x75, 0, 0xB9 };
-    const uint8_t gn4[] = { 0x48, 0x8B, 0x0D, 0,0,0,0, 0x48, 0x85, 0xC9, 0x75 };
-    const uint8_t gn5[] = { 0x75, 0x09, 0x48, 0x8B, 0x05, 0,0,0,0, 0xEB };
-    Sig gnSigs[] = {
-        { gn1, "xxx????xxxxx",  3, 7 },
-        { gn2, "xxx????xxxxx",  3, 7 },
-        { gn3, "xxx????xxxx?x", 3, 7 },
-        { gn4, "xxx????xxxx",   3, 7 },
-        { gn5, "xxxxx????x",    5, 9 }
-    };
-    for (const auto& s : gnSigs) {
-        size_t off = 0;
-        while (!g_status.gNamesAddr) {
-            uintptr_t hit = FindPattern(g_status.moduleBase, g_status.moduleSize, s.pat, s.mask, off);
-            if (!hit) break;
-            uintptr_t cand = ResolveRip(hit, s.disp, s.len);
-            if (VerifyGNamesCandidate(cand)) {
-                g_status.gNamesAddr = cand;
-                break;
-            }
-            off = (hit - g_status.moduleBase) + 1;
-        }
-        if (g_status.gNamesAddr) break;
+    // 1) Lock verified v2.1.2 GWorld & GUObjectArray RVAs
+    if (KAKAROT_V212_GWORLD_RVA < g_status.moduleSize) {
+        g_status.gWorldAddr = g_status.moduleBase + KAKAROT_V212_GWORLD_RVA;
+    }
+    if (KAKAROT_V212_GOBJECTS_RVA < g_status.moduleSize) {
+        g_status.gObjectsAddr = g_status.moduleBase + KAKAROT_V212_GOBJECTS_RVA;
+        g_gobjectsPtr = g_status.gObjectsAddr;
+        g_gobjectsNum = g_status.gObjectsAddr + 0x14;
     }
 
-    // 2) GUObjectArray
-    const uint8_t go1[] = { 0x48, 0x8B, 0x05, 0,0,0,0, 0x48, 0x8B, 0x0C, 0xC8, 0x48, 0x8D, 0x04, 0xD1 };
-    const uint8_t go2[] = { 0x48, 0x8B, 0x05, 0,0,0,0, 0x48, 0x8B, 0x0C, 0xC8, 0x48, 0x8D, 0x1C, 0xD1 };
-    const uint8_t go3[] = { 0x48, 0x8B, 0x05, 0,0,0,0, 0x48, 0x8B, 0x0C, 0xC8 };
-    const uint8_t go4[] = { 0x48, 0x8B, 0x0D, 0,0,0,0, 0x48, 0x8B, 0x04, 0xC1 };
-    Sig goSigs[] = {
-        { go1, "xxx????xxxxxxxx", 3, 7 },
-        { go2, "xxx????xxxxxxxx", 3, 7 },
-        { go3, "xxx????xxxx",     3, 7 },
-        { go4, "xxx????xxxx",     3, 7 }
-    };
-    for (const auto& s : goSigs) {
-        size_t off = 0;
-        while (!g_status.gObjectsAddr) {
-            uintptr_t hit = FindPattern(g_status.moduleBase, g_status.moduleSize, s.pat, s.mask, off);
-            if (!hit) break;
-            uintptr_t cand = ResolveRip(hit, s.disp, s.len);
-            if (VerifyGObjectsCandidate(cand)) {
-                g_status.gObjectsAddr = cand;
-                g_gobjectsPtr = cand;
-                g_gobjectsNum = cand + 0x14;
-                break;
-            }
-            off = (hit - g_status.moduleBase) + 1;
-        }
-        if (g_status.gObjectsAddr) break;
-    }
-
-    // 3) GWorld
-    const uint8_t gw1[] = { 0x48, 0x8B, 0x1D, 0,0,0,0, 0x48, 0x85, 0xDB, 0x74, 0, 0x41, 0xB0, 0x01 };
-    const uint8_t gw2[] = { 0x48, 0x8B, 0x05, 0,0,0,0, 0x48, 0x3B, 0xC3, 0x48, 0x0F, 0x44 };
-    const uint8_t gw3[] = { 0x48, 0x8B, 0x3D, 0,0,0,0, 0x48, 0x85, 0xFF, 0x0F, 0x84 };
-    const uint8_t gw4[] = { 0x48, 0x8B, 0x05, 0,0,0,0, 0x48, 0x85, 0xC0, 0x74, 0, 0x48, 0x8B, 0x80 };
-    Sig gwSigs[] = {
-        { gw1, "xxx????xxxx?xxx", 3, 7 },
-        { gw2, "xxx????xxxxxx",   3, 7 },
-        { gw3, "xxx????xxxxx",    3, 7 },
-        { gw4, "xxx????xxxx?xxx", 3, 7 }
-    };
-    for (const auto& s : gwSigs) {
-        uintptr_t hit = FindPattern(g_status.moduleBase, g_status.moduleSize, s.pat, s.mask);
-        if (hit) {
-            uintptr_t cand = ResolveRip(hit, s.disp, s.len);
-            if (IsReadablePtr(cand, 8)) {
-                g_status.gWorldAddr = cand;
-                break;
-            }
-        }
-    }
+    // 2) Direct .data section scan for GNames (handles both pointer & inline TNameEntryArray)
+    ScanDataSectionForGNames();
 
     g_status.scanned = true;
     int found = (g_status.gWorldAddr ? 1 : 0) + (g_status.gObjectsAddr ? 1 : 0) + (g_status.gNamesAddr ? 1 : 0);
-    g_status.statusMsg = "Scan complete (" + std::to_string(found) + "/3 globals verified).";
+    g_status.statusMsg = "v5 Ready (" + std::to_string(found) + "/3 globals verified)!";
     BootLog::Write(g_status.statusMsg);
 }
 
@@ -339,6 +275,55 @@ static std::string GetOwnerParticleSystemName(uintptr_t obj) {
     return "";
 }
 
+// Works with OR without GNames!
+static void UpdateSlowMo() {
+    if (!g_status.gWorldAddr) return;
+    uintptr_t uworld = 0;
+    if (!SafeReadPtr(g_status.gWorldAddr, &uworld) || !IsReadablePtr(uworld, 0x40)) return;
+    uintptr_t level = 0;
+    if (!SafeReadPtr(uworld + 0x30, &level) || !IsReadablePtr(level, 0x2C0)) return;
+
+    uintptr_t ws = 0;
+    size_t foundDilOff = 0;
+
+    for (size_t off = 0x200; off <= 0x2B0; off += 8) {
+        uintptr_t cand = 0;
+        if (!SafeReadPtr(level + off, &cand) || !IsReadablePtr(cand, 0x460)) continue;
+
+        bool nameMatch = false;
+        if (g_status.gNamesAddr) {
+            nameMatch = (GetUObjectClassName(cand) == "WorldSettings");
+        }
+        if (nameMatch || !g_status.gNamesAddr) {
+            // Look for TimeDilation / MatineeTimeDilation / DemoPlayTimeDilation (three consecutive 1.0f floats)
+            for (size_t doff = 0x380; doff <= 0x440; doff += 4) {
+                float f0 = 0, f1 = 0, f2 = 0;
+                if (SafeReadF32(cand + doff, &f0) && SafeReadF32(cand + doff + 4, &f1) && SafeReadF32(cand + doff + 8, &f2)) {
+                    if (f0 > 0.05f && f0 <= 2.0f && std::fabs(f1 - 1.0f) < 0.001f && std::fabs(f2 - 1.0f) < 0.001f) {
+                        ws = cand;
+                        foundDilOff = doff;
+                        break;
+                    }
+                }
+            }
+            if (ws) break;
+        }
+    }
+
+    if (ws && foundDilOff) {
+        g_cachedWorldSettings = ws;
+        g_timeDilationOff = foundDilOff;
+        static bool wasSlowMo = false;
+        if (g_modState.slowMoEnabled) {
+            SafeWriteF32(ws + g_timeDilationOff, g_modState.slowMoScale);
+            wasSlowMo = true;
+        } else if (wasSlowMo) {
+            SafeWriteF32(ws + g_timeDilationOff, 1.0f);
+            wasSlowMo = false;
+        }
+    }
+}
+
 namespace UE4Bridge {
 
 void Initialize() {
@@ -352,52 +337,48 @@ const UE4ScanStatus& GetStatus() {
 void DumpScoutLog(const std::string& logPath) {
     std::ofstream out(logPath);
     if (!out) return;
-    out << "=== Kakarot Mod Menu UE4.21 Scout Log (v3) ===\n";
+    out << "=== Kakarot Mod Menu UE4.21 Scout Log (v5) ===\n";
     out << std::hex << std::uppercase;
-    out << "ModuleBase  : 0x" << g_status.moduleBase << "\n";
-    out << "ModuleSize  : 0x" << g_status.moduleSize << "\n";
-    out << "GWorld      : 0x" << g_status.gWorldAddr
+    out << "ModuleBase   : 0x" << g_status.moduleBase << "\n";
+    out << "ModuleSize   : 0x" << g_status.moduleSize << "\n";
+    out << "GWorld       : 0x" << g_status.gWorldAddr
         << " (RVA: 0x" << (g_status.gWorldAddr ? (g_status.gWorldAddr - g_status.moduleBase) : 0) << ")\n";
-    out << "GUObjectArr : 0x" << g_status.gObjectsAddr
+    out << "GUObjectArr  : 0x" << g_status.gObjectsAddr
         << " (RVA: 0x" << (g_status.gObjectsAddr ? (g_status.gObjectsAddr - g_status.moduleBase) : 0) << ")\n";
-    out << "GNames      : 0x" << g_status.gNamesAddr
-        << " (RVA: 0x" << (g_status.gNamesAddr ? (g_status.gNamesAddr - g_status.moduleBase) : 0) << ")\n";
-
-    if (!g_status.gNamesAddr || !g_status.gObjectsAddr || !g_status.gWorldAddr) {
-        out << "\n--- String XREF Fallback Hints ---\n";
-        const wchar_t* probes[] = { L"ByteProperty", L"SeamlessTravel FlushLevelStreaming", L"MaxObjectsNotConsideredByGC" };
-        for (auto* w : probes) {
-            uintptr_t x = FindStringXref(g_status.moduleBase, g_status.moduleSize, w);
-            out << "XREF RVA: 0x" << (x ? (x - g_status.moduleBase) : 0);
-            if (x && IsReadablePtr(x - 16, 48)) {
-                out << " bytes:";
-                const uint8_t* b = reinterpret_cast<const uint8_t*>(x - 16);
-                for (int i = 0; i < 48; ++i) out << " " << std::setw(2) << std::setfill('0') << (int)b[i];
-            }
-            out << "\n";
-        }
-    }
+    out << "GNames       : 0x" << g_status.gNamesAddr
+        << " (RVA: 0x" << (g_status.gNamesAddr ? (g_status.gNamesAddr - g_status.moduleBase) : 0)
+        << ") inline=" << (g_gnamesIsInline ? 1 : 0) << " strOff=0x" << g_fnameStrOffset << "\n";
+    out << "WorldSettings: 0x" << g_cachedWorldSettings << " TimeDilOff=0x" << g_timeDilationOff << "\n";
 
     out << std::dec;
     if (g_status.gNamesAddr) {
-        out << "\nGNames[0..3]: " << ReadFName(0) << ", " << ReadFName(1) << ", " << ReadFName(2) << ", " << ReadFName(3) << "\n";
+        out << "GNames[0..3] : " << ReadFName(0) << ", " << ReadFName(1) << ", " << ReadFName(2) << ", " << ReadFName(3) << "\n";
     }
 
     if (g_status.gObjectsAddr && g_status.gNamesAddr) {
         out << "\n--- Loaded Aura ParticleSystems in Memory ---\n";
         int psCount = 0;
+        int amCount = 0;
         ForEachUObject([&](uintptr_t obj) {
             std::string cls = GetUObjectClassName(obj);
             if (cls == "ParticleSystem") {
                 std::string name = GetUObjectName(obj);
                 if (name.find("ACA") != std::string::npos || name.find("aura") != std::string::npos ||
-                    name.find("Aura") != std::string::npos || name.find("charge") != std::string::npos) {
-                    out << "  [PS] " << name << "\n";
+                    name.find("Aura") != std::string::npos || name.find("charge") != std::string::npos ||
+                    name.find("Heat") != std::string::npos) {
+                    if (psCount < 40) out << "  [PS] " << name << "\n";
                     ++psCount;
+                }
+            } else if (cls == "AnimMontage") {
+                std::string name = GetUObjectName(obj);
+                if (name.find("_CMB_") != std::string::npos || name.find("_DC") != std::string::npos) {
+                    if (amCount < 20) out << "  [AM] " << name << "\n";
+                    ++amCount;
                 }
             }
         });
         out << "Total matching aura ParticleSystems: " << psCount << "\n";
+        out << "Total matching combo AnimMontages  : " << amCount << "\n";
     }
 
     out.flush();
@@ -417,6 +398,9 @@ void TickRuntime(float deltaSec, float totalSec) {
         }
     }
 
+    // Live HUD-style Slow-Mo (F2) — works immediately!
+    UpdateSlowMo();
+
     bool anyAssigned = false;
     for (const auto& s : g_modState.slots) {
         if (s.assignedPreset >= 0 && s.assignedPreset < static_cast<int>(g_modState.presets.size())) {
@@ -425,27 +409,25 @@ void TickRuntime(float deltaSec, float totalSec) {
         }
     }
 
-    if (!anyAssigned || !g_status.gObjectsAddr || !g_status.gNamesAddr) return;
+    if (!g_status.gObjectsAddr || !g_status.gNamesAddr) return;
 
     g_applyCooldown -= deltaSec;
     if (g_applyCooldown > 0.0f) return;
-    g_applyCooldown = anyRainbowActive ? 0.066f : 1.0f;
+    g_applyCooldown = anyRainbowActive ? 0.066f : 0.75f;
 
     int hits = 0;
     ForEachUObject([&](uintptr_t obj) {
         std::string cls = GetUObjectClassName(obj);
-        if (cls != "ParticleModuleColor" && cls != "ParticleModuleColorOverLife" && cls != "ParticleModuleColorScaleOverLife") {
-            return;
-        }
-        std::string psName = GetOwnerParticleSystemName(obj);
-        if (psName.empty()) return;
-
-        for (const auto& slot : g_modState.slots) {
-            if (slot.assignedPreset < 0 || slot.assignedPreset >= static_cast<int>(g_modState.presets.size())) continue;
-            if (psName.find(slot.ueAssetPrefix) != std::string::npos) {
-                const auto& pr = g_modState.presets[slot.assignedPreset];
-                hits += SafePatchColorModulePOD(obj, pr.coreRgb, pr.outerRgb, pr.intensity);
-                break;
+        if (anyAssigned && (cls == "ParticleModuleColor" || cls == "ParticleModuleColorOverLife" || cls == "ParticleModuleColorScaleOverLife")) {
+            std::string psName = GetOwnerParticleSystemName(obj);
+            if (psName.empty()) return;
+            for (const auto& slot : g_modState.slots) {
+                if (slot.assignedPreset < 0 || slot.assignedPreset >= static_cast<int>(g_modState.presets.size())) continue;
+                if (psName.find(slot.ueAssetPrefix) != std::string::npos) {
+                    const auto& pr = g_modState.presets[slot.assignedPreset];
+                    hits += SafePatchColorModulePOD(obj, pr.coreRgb, pr.outerRgb, pr.intensity);
+                    break;
+                }
             }
         }
     });
