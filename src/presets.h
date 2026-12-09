@@ -8,8 +8,8 @@
 
 enum class AuraStyle : int {
     Classic = 0,
-    Flame   = 1, // Fire / HeatUp / Unblockable-style flame aura
-    Both    = 2  // Classic + Fire together with independent colors & glow!
+    Flame   = 1, // Surge / Fire / Unblockable-style flame aura
+    Both    = 2  // Classic + Surge/Fire together with independent colors & glow
 };
 
 enum class AuraSize : int {
@@ -18,41 +18,52 @@ enum class AuraSize : int {
     Both  = 2
 };
 
+enum class SlotCategory : int {
+    Hero    = 0,
+    Form    = 1,
+    Villain = 2,
+    Surge   = 3
+};
+
 struct AuraPreset {
     std::string name;
     std::string assetTag;
     AuraStyle   style = AuraStyle::Both;
     AuraSize    size  = AuraSize::Both;
     // Classic Charge Aura colors & glow
-    float       coreRgb[3]      = { 1.0f, 1.0f, 1.0f };
-    float       outerRgb[3]     = { 0.85f, 0.92f, 1.0f };
-    float       intensity       = 1.35f; // Classic Glow Intensity (0.20 - 5.00)
-    // Fire / Flame Aura colors & glow (separate from Classic!)
-    float       flameCoreRgb[3] = { 1.0f, 0.95f, 0.80f };
-    float       flameOuterRgb[3]= { 1.0f, 0.35f, 0.08f };
-    float       flameIntensity  = 1.50f; // Fire Glow Intensity (0.20 - 5.00)
-    float       auraScale       = 1.00f; // Live size scale (0.50x - 2.50x)
-    bool        isRainbow       = false;
-    float       rainbowSpd      = 0.35f;
-    bool        isCustom        = false;
+    float       coreRgb[3]       = { 1.0f, 1.0f, 1.0f };
+    float       outerRgb[3]      = { 0.85f, 0.92f, 1.0f };
+    float       intensity        = 1.35f; // Classic Glow Intensity (0.20 - 5.00)
+    // Surge / Fire Aura colors & glow
+    float       flameCoreRgb[3]  = { 1.0f, 0.95f, 0.80f };
+    float       flameOuterRgb[3] = { 1.0f, 0.35f, 0.08f };
+    float       flameIntensity   = 1.50f; // Surge / Fire Glow Intensity (0.20 - 5.00)
+    float       auraScale        = 1.00f; // Safe character aura scale (0.50x - 2.00x)
+    bool        isRainbow        = false;
+    float       rainbowSpd       = 0.35f;
+    bool        isCustom         = false;
 };
 
 struct TargetSlot {
-    std::string label;
-    std::string ueAssetPrefix; // Primary ParticleSystem / Material prefix
-    std::string firePrefix;    // Matching Fire / Heat / Phase01 material/PS prefix
-    std::string charCode;      // Non-empty for Specific Character slots
-    int         assignedPreset = -1; // -1 = Keep ~mods default
+    std::string  label;
+    std::string  ueAssetPrefix; // Primary Classic ParticleSystem prefix
+    std::string  firePrefix;    // Matching Surge / Fire / Heat material or PS prefix
+    std::string  charCode;      // UE4 cpl code (e.g. "cpl011" Piccolo, "cpl013" Cell)
+    SlotCategory category = SlotCategory::Hero;
+    bool         isEnemySlot = false; // Also matches enemy charge_sign_enemy when this char is in battle
+    int          assignedPreset = -1; // -1 = Keep ~mods default
 };
 
 struct ModState {
     bool  menuOpen        = false;
     bool  slowMoEnabled   = false;
+    bool  r3SlowMoToggle  = true;  // Click R3 for instant split-second Slow-Mo!
     float slowMoScale     = 0.35f;
     float comboSpeedScale = 1.00f;
+    bool  alwaysOnSurge   = false; // Keep Surge / Fire aura emitters active continuously
     int   selectedSlot    = 0;
     int   selectedPreset  = 0;
-    bool  liveEditSlot    = true;  // Live-update selected slot when sliders move
+    bool  liveEditSlot    = true;
     bool  cacheDirty      = false;
     std::string detectedCharName = "None (Manual selection always works)";
     std::string detectedCharCode = "";
@@ -62,33 +73,40 @@ struct ModState {
 
     void InitDefaults() {
         slots = {
-            // === Form / Global Aura Slots ===
-            { "Piccolo (Base)",              "PS_ACA_PBase",             "MI_cmn_PBaseAura",      "", -1 },
-            { "Piccolo (Nail Fuse)",         "PS_ACA_Fuse",              "MI_cmn_FuseAura",       "", -1 },
-            { "Piccolo (True Namek)",        "PS_ACA_TrueFuse",          "MI_cmn_TrueFuseAura",   "", -1 },
-            { "Base White (All Base)",       "PS_skill_cmn_charge_aura", "aura_heat",             "", -1 },
-            { "Kaioken",                     "PS_ACA_Kaio",              "MI_cmn_KaioAura",       "", -1 },
-            { "Super Saiyan 1",              "PS_ACA_SuperS_",           "MI_cmn_SuperSAura",     "", -1 },
-            { "Super Saiyan 2",              "PS_ACA_SuperS2",           "MI_cmn_SuperS2Aura",    "", -1 },
-            { "Super Saiyan 3",              "PS_ACA_SuperS3",           "MI_cmn_SuperS3Aura",    "", -1 },
-            { "Super Saiyan God",            "PS_ACA_SSGod",             "MI_cmn_SSGodAura",      "", -1 },
-            { "SSGSS (Blue)",                "PS_ACA_SSGSS",             "ssgss_aura",            "", -1 },
-            { "Gohan Potential Unleashed",   "PS_ACA_GoPower",           "MI_cmn_GoPowerAura",    "", -1 },
-            { "Bardock (SotWR)",             "PS_ACA_BarSpirit",         "MI_cmn_BarSpiritAura",  "", -1 },
-            { "Fire / Surge / Rage Aura",    "phese01_aura",             "SP_aura",               "", -1 },
+            // === HEROES (Base & Enemy versions where applicable) ===
+            { "Goku (Base)",                    "PS_skill_cmn_charge_aura", "aura_heat",            "cpl001", SlotCategory::Hero, false, -1 },
+            { "Piccolo (Base + Enemy Piccolo)", "PS_ACA_PBase",             "MI_cmn_PBaseAura",     "cpl011", SlotCategory::Hero, true,  -1 },
+            { "Vegeta (Base + Enemy Vegeta)",   "PS_skill_cmn_charge_aura", "aura_heat",            "cpl003", SlotCategory::Hero, true,  -1 },
+            { "Gohan (Base)",                   "PS_skill_cmn_charge_aura", "aura_heat",            "cpl002", SlotCategory::Hero, false, -1 },
+            { "Future Trunks (Base)",           "PS_skill_cmn_charge_aura", "aura_heat",            "cpl028", SlotCategory::Hero, false, -1 },
+            { "Vegito (Base)",                  "PS_skill_cmn_charge_aura", "aura_heat",            "cpl043", SlotCategory::Hero, false, -1 },
+            { "Bardock (Base / SotWR)",         "PS_ACA_BarSpirit",         "MI_cmn_BarSpiritAura", "cpl027", SlotCategory::Hero, false, -1 },
+            { "Krillin (Base)",                 "PS_skill_cmn_charge_aura", "aura_heat",            "cpl006", SlotCategory::Hero, false, -1 },
+            { "Tien / Yamcha (Base)",           "PS_skill_cmn_charge_aura", "aura_heat",            "cpl008", SlotCategory::Hero, false, -1 },
 
-            // === Specific Character Slots (Works immediately — no scanner required!) ===
-            { "[Char] Goku (Base / Active)",         "PS_skill_cmn_charge_aura", "aura_heat",      "cpl001", -1 },
-            { "[Char] Vegeta (Base / Active)",       "PS_skill_cmn_charge_aura", "aura_heat",      "cpl003", -1 },
-            { "[Char] Gohan (Base / Active)",        "PS_skill_cmn_charge_aura", "aura_heat",      "cpl002", -1 },
-            { "[Char] Piccolo (Base / Active)",      "PS_ACA_PBase",             "TrueFuseAura",   "cpl011", -1 },
-            { "[Char] Future Trunks (Base / Active)","PS_skill_cmn_charge_aura", "aura_heat",      "cpl028", -1 },
-            { "[Char] Vegito (Base / Active)",       "PS_skill_cmn_charge_aura", "aura_heat",      "cpl043", -1 },
-            { "[Char] Bardock (Base / Active)",      "PS_ACA_BarSpirit",         "BarSpiritAura",  "cpl027", -1 },
-            { "[Char] Krillin (Base / Active)",      "PS_skill_cmn_charge_aura", "aura_heat",      "cpl006", -1 },
-            { "[Char] Frieza (Active)",              "PS_skill_cpl005",          "cpl005",         "cpl005", -1 },
-            { "[Char] Cell (Active)",                "phese01_aura",             "phase01",        "cpl013", -1 },
-            { "[Char] Majin Buu (Active)",           "cpl038B_Buff_aura",        "cpl037",         "cpl038", -1 }
+            // === TRANSFORMATIONS / FORMS ===
+            { "Kaioken",                        "PS_ACA_Kaio",              "MI_cmn_KaioAura",      "",       SlotCategory::Form, false, -1 },
+            { "Super Saiyan 1",                 "PS_ACA_SuperS_",           "MI_cmn_SuperSAura",    "",       SlotCategory::Form, false, -1 },
+            { "Super Saiyan 2",                 "PS_ACA_SuperS2",           "MI_cmn_SuperS2Aura",   "",       SlotCategory::Form, false, -1 },
+            { "Super Saiyan 3",                 "PS_ACA_SuperS3",           "MI_cmn_SuperS3Aura",   "",       SlotCategory::Form, false, -1 },
+            { "Super Saiyan God",               "PS_ACA_SSGod",             "MI_cmn_SSGodAura",     "",       SlotCategory::Form, false, -1 },
+            { "SSGSS (Blue)",                   "PS_ACA_SSGSS",             "ssgss_aura",           "",       SlotCategory::Form, false, -1 },
+            { "Gohan Potential Unleashed",      "PS_ACA_GoPower",           "MI_cmn_GoPowerAura",   "",       SlotCategory::Form, false, -1 },
+            { "Piccolo (Nail / True Namek)",    "PS_ACA_TrueFuse",          "MI_cmn_TrueFuseAura",  "",       SlotCategory::Form, false, -1 },
+
+            // === VILLAINS & BOSSES ===
+            { "Raditz",                         "PS_skill_cmn_charge_sign_enemy", "phese01_aura",   "cpl012", SlotCategory::Villain, true, -1 },
+            { "Nappa",                          "PS_skill_cmn_charge_sign_enemy", "phese01_aura",   "cpl021", SlotCategory::Villain, true, -1 },
+            { "Frieza",                         "PS_skill_cpl005",                "cpl005",         "cpl005", SlotCategory::Villain, true, -1 },
+            { "Android 17",                     "PS_skill_cmn_charge_sign_enemy", "phese01_aura",   "cpl018", SlotCategory::Villain, true, -1 },
+            { "Android 18",                     "PS_skill_cmn_charge_sign_enemy", "phese01_aura",   "cpl019", SlotCategory::Villain, true, -1 },
+            { "Cell (All Forms)",               "PS_skill_cmn_charge_sign_enemy", "phese01_aura",   "cpl013", SlotCategory::Villain, true, -1 },
+            { "Majin Buu (All Forms)",          "cpl038B_Buff_aura",              "cpl037",         "cpl038", SlotCategory::Villain, true, -1 },
+            { "Beerus (God of Destruction)",    "PS_skill_cmn_charge_sign_enemy", "phese01_aura",   "cpl067", SlotCategory::Villain, true, -1 },
+            { "Robots / Generic Enemies",       "PS_skill_cmn_charge_sign_enemy", "magic_aura",     "",       SlotCategory::Villain, false,-1 },
+
+            // === SURGE / FIRE AURA GLOBAL ===
+            { "Surge / Fire Aura (All SP & HeatUp)", "SP_aura",             "aura_heat",            "",       SlotCategory::Surge, false, -1 }
         };
 
         auto mk = [](const char* n, const char* tag, AuraStyle st,
@@ -109,21 +127,22 @@ struct ModState {
         };
 
         presets = {
-            mk("Piccolo Emerald Green",       "PS_ACA_PBase",     AuraStyle::Both,    0.70f,1.00f,0.72f, 0.10f,0.90f,0.28f, 1.50f,  0.80f,1.00f,0.75f, 0.10f,0.95f,0.25f, 1.60f),
-            mk("Rainbow Nonstop Cycle",       "PS_ACA_Rainbow",   AuraStyle::Both,    1.00f,0.30f,0.30f, 0.30f,0.90f,1.00f, 1.80f,  1.00f,0.30f,0.30f, 0.30f,0.90f,1.00f, 1.80f, true, 0.45f),
-            mk("Base White (Classic + Fire)", "PS_skill_cmn",     AuraStyle::Both,    1.00f,1.00f,1.00f, 0.82f,0.90f,1.00f, 1.25f,  1.00f,1.00f,1.00f, 0.78f,0.88f,1.00f, 1.40f),
-            mk("Crimson Fire (Unblockable)",  "phese01_aura",     AuraStyle::Flame,   1.00f,0.60f,0.40f, 0.95f,0.12f,0.08f, 1.50f,  1.00f,0.55f,0.25f, 1.00f,0.08f,0.05f, 2.00f),
-            mk("Golden SSJ Fire",             "PS_ACA_SuperS_",   AuraStyle::Both,    1.00f,0.98f,0.65f, 1.00f,0.80f,0.10f, 1.45f,  1.00f,0.98f,0.55f, 1.00f,0.75f,0.05f, 1.85f),
-            mk("SSGSS Cyan Fire",             "PS_ACA_SSGSS",     AuraStyle::Both,    0.82f,0.98f,1.00f, 0.06f,0.68f,1.00f, 1.50f,  0.78f,0.98f,1.00f, 0.04f,0.62f,1.00f, 1.85f),
-            mk("Super Saiyan God Fire",       "PS_ACA_SSGod",     AuraStyle::Both,    1.00f,0.82f,0.35f, 1.00f,0.22f,0.08f, 1.50f,  1.00f,0.76f,0.24f, 1.00f,0.16f,0.05f, 1.90f),
-            mk("Kaioken Crimson",             "PS_ACA_Kaio",      AuraStyle::Both,    1.00f,0.55f,0.45f, 0.95f,0.08f,0.12f, 1.45f,  1.00f,0.48f,0.32f, 0.98f,0.05f,0.08f, 1.80f),
-            mk("Ultra Instinct Silver",       "PS_skill_cmn",     AuraStyle::Both,    0.96f,0.98f,1.00f, 0.60f,0.78f,1.00f, 1.65f,  0.95f,0.98f,1.00f, 0.55f,0.72f,1.00f, 1.90f),
-            mk("SSJ Rose Pink Fire",          "PS_ACA_SSGSS",     AuraStyle::Both,    1.00f,0.75f,0.88f, 0.95f,0.15f,0.55f, 1.55f,  1.00f,0.68f,0.82f, 0.92f,0.10f,0.48f, 1.85f),
-            mk("True Namek Fusion",           "PS_ACA_TrueFuse",  AuraStyle::Both,    0.95f,1.00f,0.68f, 0.42f,0.96f,0.25f, 1.40f,  1.00f,0.98f,0.60f, 0.32f,0.95f,0.22f, 1.70f),
-            mk("Gohan Potential Unleashed",   "PS_ACA_GoPower",   AuraStyle::Both,    1.00f,1.00f,1.00f, 0.72f,0.86f,1.00f, 1.35f,  0.98f,1.00f,1.00f, 0.65f,0.82f,1.00f, 1.60f),
-            mk("Bardock Spirit Blue",         "PS_ACA_BarSpirit", AuraStyle::Both,    0.95f,0.98f,1.00f, 0.38f,0.78f,1.00f, 1.35f,  0.92f,0.96f,1.00f, 0.25f,0.72f,1.00f, 1.65f),
-            mk("Rage Villain Purple",         "phese01_aura",     AuraStyle::Flame,   0.95f,0.55f,1.00f, 0.58f,0.08f,0.92f, 1.45f,  0.92f,0.45f,1.00f, 0.52f,0.05f,0.95f, 1.85f),
-            mk("Frieza Imperial Gold",        "PS_skill_cpl005",  AuraStyle::Both,    1.00f,0.95f,0.65f, 0.95f,0.70f,0.08f, 1.45f,  1.00f,0.92f,0.55f, 0.98f,0.68f,0.05f, 1.80f)
+            mk("Piccolo Light Greenish-White", "PS_ACA_PBase",     AuraStyle::Both,  0.90f,1.00f,0.92f, 0.45f,0.98f,0.58f, 1.45f,  0.88f,1.00f,0.90f, 0.35f,0.96f,0.48f, 1.65f),
+            mk("Piccolo Emerald Green",        "PS_ACA_PBase",     AuraStyle::Both,  0.70f,1.00f,0.72f, 0.10f,0.90f,0.28f, 1.50f,  0.75f,1.00f,0.72f, 0.08f,0.95f,0.22f, 1.70f),
+            mk("Cell Bio-Green",               "phese01_aura",     AuraStyle::Both,  0.78f,1.00f,0.62f, 0.18f,0.88f,0.20f, 1.55f,  0.82f,1.00f,0.55f, 0.14f,0.92f,0.16f, 1.80f),
+            mk("Android 17/18 Electric Blue",  "phese01_aura",     AuraStyle::Both,  0.80f,0.95f,1.00f, 0.12f,0.55f,1.00f, 1.50f,  0.78f,0.94f,1.00f, 0.08f,0.48f,1.00f, 1.75f),
+            mk("Raditz Villain Purple",        "phese01_aura",     AuraStyle::Both,  0.92f,0.62f,1.00f, 0.56f,0.10f,0.95f, 1.55f,  0.90f,0.52f,1.00f, 0.50f,0.06f,0.98f, 1.85f),
+            mk("Rainbow Nonstop Cycle",        "PS_ACA_Rainbow",   AuraStyle::Both,  1.00f,0.30f,0.30f, 0.30f,0.90f,1.00f, 1.80f,  1.00f,0.30f,0.30f, 0.30f,0.90f,1.00f, 1.80f, true, 0.45f),
+            mk("Base White (Classic + Fire)",  "PS_skill_cmn",     AuraStyle::Both,  1.00f,1.00f,1.00f, 0.82f,0.90f,1.00f, 1.25f,  1.00f,1.00f,1.00f, 0.78f,0.88f,1.00f, 1.45f),
+            mk("Crimson Fire (Surge/Rage)",    "phese01_aura",     AuraStyle::Flame, 1.00f,0.60f,0.40f, 0.95f,0.12f,0.08f, 1.50f,  1.00f,0.55f,0.25f, 1.00f,0.08f,0.05f, 2.00f),
+            mk("Golden SSJ Fire",              "PS_ACA_SuperS_",   AuraStyle::Both,  1.00f,0.98f,0.65f, 1.00f,0.80f,0.10f, 1.45f,  1.00f,0.98f,0.55f, 1.00f,0.75f,0.05f, 1.85f),
+            mk("SSGSS Cyan Fire",              "PS_ACA_SSGSS",     AuraStyle::Both,  0.82f,0.98f,1.00f, 0.06f,0.68f,1.00f, 1.50f,  0.78f,0.98f,1.00f, 0.04f,0.62f,1.00f, 1.85f),
+            mk("Super Saiyan God Fire",        "PS_ACA_SSGod",     AuraStyle::Both,  1.00f,0.82f,0.35f, 1.00f,0.22f,0.08f, 1.50f,  1.00f,0.76f,0.24f, 1.00f,0.16f,0.05f, 1.90f),
+            mk("Kaioken Crimson",              "PS_ACA_Kaio",      AuraStyle::Both,  1.00f,0.55f,0.45f, 0.95f,0.08f,0.12f, 1.45f,  1.00f,0.48f,0.32f, 0.98f,0.05f,0.08f, 1.80f),
+            mk("Ultra Instinct Silver",        "PS_skill_cmn",     AuraStyle::Both,  0.96f,0.98f,1.00f, 0.60f,0.78f,1.00f, 1.65f,  0.95f,0.98f,1.00f, 0.55f,0.72f,1.00f, 1.90f),
+            mk("SSJ Rose Pink Fire",           "PS_ACA_SSGSS",     AuraStyle::Both,  1.00f,0.75f,0.88f, 0.95f,0.15f,0.55f, 1.55f,  1.00f,0.68f,0.82f, 0.92f,0.10f,0.48f, 1.85f),
+            mk("Frieza Imperial Gold",         "PS_skill_cpl005",  AuraStyle::Both,  1.00f,0.95f,0.65f, 0.95f,0.70f,0.08f, 1.45f,  1.00f,0.92f,0.55f, 0.98f,0.68f,0.05f, 1.80f),
+            mk("Majin Buu Bubblegum Pink",     "cpl038B_Buff_aura",AuraStyle::Both,  1.00f,0.82f,0.92f, 0.98f,0.35f,0.72f, 1.50f,  1.00f,0.78f,0.90f, 0.96f,0.28f,0.68f, 1.75f)
         };
     }
 

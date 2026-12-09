@@ -1,8 +1,10 @@
 #include "ue4_bridge.h"
 #include "presets.h"
 #include "boot_log.h"
+#include "xinput_proxy.h"
 #include <windows.h>
 #include <psapi.h>
+#include <xinput.h>
 #include <fstream>
 #include <iomanip>
 #include <vector>
@@ -22,6 +24,7 @@ static uintptr_t g_cachedWorld         = 0;
 static uintptr_t g_cachedWorldSettings = 0;
 static size_t    g_timeDilationOff     = 0;
 static std::string g_worldSettingsCls  = "";
+static bool      g_prevR3Down          = false;
 
 enum class TargetKind : int {
     ColorModule  = 0,
@@ -33,22 +36,25 @@ struct CachedAuraTarget {
     uintptr_t  obj;
     int        slotIndex;
     TargetKind kind;
-    bool       isFlameLayer; // false = Classic Charge layer, true = Fire / Heat / Phase01 layer
+    bool       isFlameLayer;
     uintptr_t  matVecArrData;
-    int        matVecIndices[8]; // ONLY verified color/emissive/glow parameter indices!
+    int        matVecIndices[8];
     int        matVecCount;
     uintptr_t  sizeArrData;
     int        sizeCount;
     float      origSizeVals[24];
+    float      lastAppliedScale;
 };
 
 static std::vector<CachedAuraTarget> g_cachedAuras;
+static std::vector<std::string>      g_activeBattleChars;
+static std::vector<uintptr_t>        g_surgePSCs;
 static float g_cacheRefreshTimer = 0.0f;
 static float g_charDetectTimer   = 0.0f;
 static float g_slowMoCheckTimer  = 0.0f;
 static float g_gnamesRetryTimer  = 0.0f;
 
-// Verified Kakarot v2.1.2 RVAs from live KakarotModMenu_scout.log
+// Verified Kakarot v2.1.2 RVAs
 static constexpr uintptr_t KAKAROT_V212_GWORLD_RVA   = 0x566CEB8;
 static constexpr uintptr_t KAKAROT_V212_GOBJECTS_RVA = 0x55759F0;
 static constexpr uintptr_t KAKAROT_V212_GNAMES_RVA   = 0x535ADB8;
@@ -79,6 +85,17 @@ static bool SafeWriteF32(uintptr_t addr, float val) {
     if (addr < 0x100000 || addr > 0x7FFFFFFFFFFF) return false;
     __try { *reinterpret_cast<float*>(addr) = val; return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static bool SafeWriteU8BitPOD(uintptr_t addr, uint8_t setMask, uint8_t clearMask) {
+    if (addr < 0x100000 || addr > 0x7FFFFFFFFFFF) return false;
+    __try {
+        uint8_t* p = reinterpret_cast<uint8_t*>(addr);
+        *p = (*p & ~clearMask) | setMask;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 static bool SafeReadAscii(uintptr_t addr, char* outBuf, int maxLen) {
@@ -192,21 +209,22 @@ static int SafePatchMatVecIndicesPOD(uintptr_t arrData, const int indices[8], in
     return patched;
 }
 
+// Strict character-sized emitter capture ONLY (rejects >220.0f background/camera-wide glare emitters!)
 static bool SafeCaptureSizeModulePOD(uintptr_t modObj, uintptr_t* outArr, int* outCount, float outOrig[24]) {
     if (!FastValidPtr(modObj)) return false;
     __try {
-        for (size_t off = 0x38; off <= 0xE8; off += 8) {
+        for (size_t off = 0x38; off <= 0xD8; off += 8) {
             uintptr_t arrData = *reinterpret_cast<const uintptr_t*>(modObj + off);
             int32_t   arrNum  = *reinterpret_cast<const int32_t*>(modObj + off + 8);
             int32_t   arrMax  = *reinterpret_cast<const int32_t*>(modObj + off + 12);
-            if (arrNum >= 3 && arrNum <= 24 && arrMax >= arrNum && arrMax <= 64 &&
+            if (arrNum >= 3 && arrNum <= 18 && arrMax >= arrNum && arrMax <= 48 &&
                 (arrNum % 3 == 0) && FastValidPtr(arrData)) {
                 const float* vals = reinterpret_cast<const float*>(arrData);
                 bool ok = true;
                 bool hasNonZero = false;
                 for (int k = 0; k < arrNum; ++k) {
-                    if (!(vals[k] >= 0.0f && vals[k] <= 5000.0f)) { ok = false; break; }
-                    if (vals[k] > 0.05f) hasNonZero = true;
+                    if (!(vals[k] >= 0.0f && vals[k] <= 220.0f)) { ok = false; break; }
+                    if (vals[k] > 1.0f) hasNonZero = true;
                 }
                 if (!ok || !hasNonZero) continue;
                 *outArr = arrData;
@@ -279,7 +297,9 @@ static bool IsScreenGlareAsset(const std::string& name) {
             lo.find("fog") != std::string::npos ||
             lo.find("distort") != std::string::npos ||
             lo.find("smoke") != std::string::npos ||
-            lo.find("dust") != std::string::npos);
+            lo.find("dust") != std::string::npos ||
+            lo.find("light") != std::string::npos ||
+            lo.find("blur") != std::string::npos);
 }
 
 static std::string ReadFName(int32_t nameIdx) {
@@ -391,7 +411,7 @@ static void SafeScanInternal() {
 
     g_status.scanned = true;
     int found = (g_status.gWorldAddr ? 1 : 0) + (g_status.gObjectsAddr ? 1 : 0) + (g_status.gNamesAddr ? 1 : 0);
-    g_status.statusMsg = "v6.3 Ready (" + std::to_string(found) + "/3 globals verified)!";
+    g_status.statusMsg = "v7 Ready (" + std::to_string(found) + "/3 globals verified)!";
     BootLog::Write(g_status.statusMsg);
 }
 
@@ -430,12 +450,16 @@ static std::string FriendlyCharName(const std::string& raw) {
     if (raw.find("cpl002") != std::string::npos) return "Gohan (" + raw + ")";
     if (raw.find("cpl003") != std::string::npos) return "Vegeta (" + raw + ")";
     if (raw.find("cpl011") != std::string::npos) return "Piccolo (" + raw + ")";
+    if (raw.find("cpl012") != std::string::npos) return "Raditz (" + raw + ")";
+    if (raw.find("cpl013") != std::string::npos) return "Cell (" + raw + ")";
+    if (raw.find("cpl018") != std::string::npos) return "Android 17 (" + raw + ")";
+    if (raw.find("cpl019") != std::string::npos) return "Android 18 (" + raw + ")";
+    if (raw.find("cpl021") != std::string::npos) return "Nappa (" + raw + ")";
     if (raw.find("cpl028") != std::string::npos) return "Future Trunks (" + raw + ")";
     if (raw.find("cpl043") != std::string::npos) return "Vegito (" + raw + ")";
     if (raw.find("cpl027") != std::string::npos) return "Bardock (" + raw + ")";
     if (raw.find("cpl006") != std::string::npos) return "Krillin (" + raw + ")";
     if (raw.find("cpl005") != std::string::npos) return "Frieza (" + raw + ")";
-    if (raw.find("cpl013") != std::string::npos) return "Cell (" + raw + ")";
     if (raw.find("cpl038") != std::string::npos || raw.find("cpl037") != std::string::npos) return "Majin Buu (" + raw + ")";
     return raw;
 }
@@ -478,38 +502,47 @@ static void DetectActiveCharacter() {
     }
 }
 
+static bool IsCharInCurrentBattle(const std::string& charCode) {
+    if (charCode.empty()) return false;
+    for (const auto& ac : g_activeBattleChars) {
+        if (ac.find(charCode) != std::string::npos) return true;
+    }
+    return false;
+}
+
 static bool SlotMatchesAsset(const TargetSlot& sl, const std::string& name) {
     if (!sl.ueAssetPrefix.empty() && name.find(sl.ueAssetPrefix) != std::string::npos) return true;
     if (!sl.firePrefix.empty() && name.find(sl.firePrefix) != std::string::npos) return true;
+    // If this is an enemy-capable character (e.g., Tutorial Enemy Piccolo, Raditz, Cell, 17, 18) currently in battle,
+    // also match the enemy charge aura asset so their enemy version gets their saved color!
+    if (sl.isEnemySlot && !sl.charCode.empty() && IsCharInCurrentBattle(sl.charCode)) {
+        if (name.find("charge_sign_enemy") != std::string::npos || name.find("phese01_aura") != std::string::npos) {
+            return true;
+        }
+    }
     return false;
 }
 
 static int FindSlotForAuraName(const std::string& name) {
+    // 1) Currently selected slot in the menu always takes priority when assigned
     if (g_modState.selectedSlot >= 0 && g_modState.selectedSlot < static_cast<int>(g_modState.slots.size())) {
         const auto& sel = g_modState.slots[g_modState.selectedSlot];
         if (sel.assignedPreset >= 0 && SlotMatchesAsset(sel, name)) {
             return g_modState.selectedSlot;
         }
     }
-    if (!g_modState.detectedCharCode.empty()) {
-        for (int s = 0; s < static_cast<int>(g_modState.slots.size()); ++s) {
-            const auto& sl = g_modState.slots[s];
-            if (!sl.charCode.empty() && sl.assignedPreset >= 0 &&
-                g_modState.detectedCharCode.find(sl.charCode) != std::string::npos &&
-                SlotMatchesAsset(sl, name)) {
-                return s;
-            }
-        }
-    }
+    // 2) Active battle characters (Heroes + Villains/Enemy Piccolo) with saved presets
     for (int s = 0; s < static_cast<int>(g_modState.slots.size()); ++s) {
         const auto& sl = g_modState.slots[s];
-        if (!sl.charCode.empty() && sl.assignedPreset >= 0 && SlotMatchesAsset(sl, name)) {
+        if (!sl.charCode.empty() && sl.assignedPreset >= 0 && IsCharInCurrentBattle(sl.charCode) &&
+            SlotMatchesAsset(sl, name)) {
             return s;
         }
     }
+    // 3) Any other assigned Character / Form / Surge slot
     for (int s = 0; s < static_cast<int>(g_modState.slots.size()); ++s) {
         const auto& sl = g_modState.slots[s];
-        if (sl.charCode.empty() && sl.assignedPreset >= 0 && SlotMatchesAsset(sl, name)) {
+        if (sl.assignedPreset >= 0 && SlotMatchesAsset(sl, name)) {
             return s;
         }
     }
@@ -530,8 +563,22 @@ static bool IsFireAssetName(const std::string& name) {
 
 static void RefreshAuraCache() {
     g_cachedAuras.clear();
+    g_activeBattleChars.clear();
+    g_surgePSCs.clear();
     if (!g_status.gObjectsAddr || !g_status.gNamesAddr) return;
 
+    // Pass 1: Collect live fighters in the current battle (includes Player + Enemy Piccolo, Raditz, Cell, 17, 18, etc.)
+    ForEachUObject([&](uintptr_t obj) {
+        std::string cls = GetUObjectClassName(obj);
+        if (cls.find("AT_Character_") != std::string::npos || cls.find("cpl0") != std::string::npos) {
+            std::string nm = GetUObjectName(obj);
+            if (nm.find("Default__") == std::string::npos) {
+                g_activeBattleChars.push_back(cls);
+            }
+        }
+    });
+
+    // Pass 2: Cache matching aura ColorModules, safe SizeModules, MaterialInstanceConstants, and Surge PSCs
     ForEachUObject([&](uintptr_t obj) {
         std::string cls = GetUObjectClassName(obj);
         if (cls == "ParticleModuleColor" || cls == "ParticleModuleColorOverLife" || cls == "ParticleModuleColorScaleOverLife") {
@@ -544,9 +591,10 @@ static void RefreshAuraCache() {
                 t.slotIndex = s;
                 t.kind = TargetKind::ColorModule;
                 t.isFlameLayer = IsFireAssetName(psName);
+                t.lastAppliedScale = 1.0f;
                 g_cachedAuras.push_back(t);
             }
-        } else if (cls == "ParticleModuleSize" || cls == "ParticleModuleSizeScale" || cls == "ParticleModuleSizeMultiplyLife") {
+        } else if (cls == "ParticleModuleSize" || cls == "ParticleModuleSizeScale") {
             std::string psName = GetOwnerParticleSystemName(obj);
             if (psName.empty() || IsScreenGlareAsset(psName)) return;
             int s = FindSlotForAuraName(psName);
@@ -556,6 +604,7 @@ static void RefreshAuraCache() {
                 t.slotIndex = s;
                 t.kind = TargetKind::SizeModule;
                 t.isFlameLayer = IsFireAssetName(psName);
+                t.lastAppliedScale = 1.0f;
                 if (SafeCaptureSizeModulePOD(obj, &t.sizeArrData, &t.sizeCount, t.origSizeVals)) {
                     g_cachedAuras.push_back(t);
                 }
@@ -577,6 +626,7 @@ static void RefreshAuraCache() {
                     t.isFlameLayer = true;
                     t.matVecArrData = arrData;
                     t.matVecCount = 0;
+                    t.lastAppliedScale = 1.0f;
                     for (int i = 0; i < arrNum && t.matVecCount < 8; ++i) {
                         std::string pName = ReadFName(nameIds[i]);
                         if (IsColorParamName(pName)) {
@@ -588,23 +638,25 @@ static void RefreshAuraCache() {
                     }
                 }
             }
+        } else if (cls == "ParticleSystemComponent") {
+            // Track live Surge / HeatUp aura components for Always-On Surge mode
+            std::string nm = ToLowerStr(GetUObjectName(obj));
+            if (nm.find("sp_aura") != std::string::npos || nm.find("heat") != std::string::npos || nm.find("surge") != std::string::npos) {
+                g_surgePSCs.push_back(obj);
+            }
         }
     });
 }
 
-// Resolve exact AWorldSettings::TimeDilation offset via UE4.21 UFloatProperty reflection!
 static size_t FindTimeDilationOffsetFromReflection() {
     size_t foundOff = 0;
     ForEachUObject([&](uintptr_t obj) {
         if (foundOff) return;
         if (GetUObjectName(obj) != "TimeDilation") return;
-        std::string cls = GetUObjectClassName(obj);
-        if (cls != "FloatProperty") return;
+        if (GetUObjectClassName(obj) != "FloatProperty") return;
         uintptr_t outer = GetUObjectOuter(obj);
         if (!FastValidPtr(outer)) return;
-        std::string outerName = GetUObjectName(outer);
-        if (outerName.find("WorldSettings") == std::string::npos) return;
-        // UE4.21 UProperty::Offset_Internal is at +0x44 (check +0x44, +0x40, +0x48)
+        if (GetUObjectName(outer).find("WorldSettings") == std::string::npos) return;
         int32_t off44 = 0;
         if (SafeReadI32(obj + 0x44, &off44) && off44 >= 0x200 && off44 <= 0x800) {
             foundOff = static_cast<size_t>(off44);
@@ -618,12 +670,10 @@ static void FindWorldSettingsNow(uintptr_t uworld) {
     g_cachedWorldSettings = 0;
     g_worldSettingsCls.clear();
 
-    // 1) Resolve exact TimeDilation offset from UE4 reflection once!
     if (!g_timeDilationOff && g_status.gNamesAddr && g_gobjectsPtr) {
         g_timeDilationOff = FindTimeDilationOffsetFromReflection();
     }
 
-    // 2) Locate live WorldSettings (or subclass like ATWorldSettings) on PersistentLevel
     uintptr_t level = 0;
     if (SafeReadPtr(uworld + 0x30, &level) && FastValidPtr(level)) {
         for (size_t off = 0x1A0; off <= 0x360; off += 8) {
@@ -648,14 +698,12 @@ static void FindWorldSettingsNow(uintptr_t uworld) {
         }
     }
 
-    // 3) Fallback: find active non-default WorldSettings instance in GUObjectArray
     if (g_status.gNamesAddr && g_gobjectsPtr) {
         ForEachUObject([&](uintptr_t obj) {
             std::string cls = GetUObjectClassName(obj);
             if (cls.find("WorldSettings") == std::string::npos) return;
             std::string nm = GetUObjectName(obj);
             if (nm.find("Default__") != std::string::npos) return;
-            // Prefer the instance whose Outer is PersistentLevel, or take the latest live instance
             if (level && GetUObjectOuter(obj) == level) {
                 g_cachedWorldSettings = obj;
                 g_worldSettingsCls = cls;
@@ -664,23 +712,33 @@ static void FindWorldSettingsNow(uintptr_t uworld) {
                 g_worldSettingsCls = cls;
             }
         });
-        if (g_cachedWorldSettings && !g_timeDilationOff) {
-            for (size_t doff = 0x280; doff <= 0x600; doff += 4) {
-                float f0 = 0, f1 = 0, f2 = 0;
-                if (SafeReadF32(g_cachedWorldSettings + doff, &f0) &&
-                    SafeReadF32(g_cachedWorldSettings + doff + 4, &f1) &&
-                    SafeReadF32(g_cachedWorldSettings + doff + 8, &f2)) {
-                    if (f0 > 0.05f && f0 <= 2.0f && std::fabs(f1 - 1.0f) < 0.001f && std::fabs(f2 - 1.0f) < 0.001f) {
-                        g_timeDilationOff = doff;
-                        break;
-                    }
-                }
-            }
-        }
     }
 }
 
+static void PollR3SlowMoToggle() {
+    if (!g_modState.r3SlowMoToggle) {
+        g_prevR3Down = false;
+        return;
+    }
+    bool r3Down = false;
+    for (DWORD i = 0; i < 4; ++i) {
+        XINPUT_STATE xs{};
+        if (XInputProxy::GetStateDirect(i, &xs) == ERROR_SUCCESS) {
+            if (xs.Gamepad.wButtons & XINPUT_GAMEPAD_RIGHT_THUMB) {
+                r3Down = true;
+                break;
+            }
+        }
+    }
+    if (r3Down && !g_prevR3Down) {
+        g_modState.slowMoEnabled = !g_modState.slowMoEnabled;
+    }
+    g_prevR3Down = r3Down;
+}
+
 static void UpdateSlowMo(float deltaSec) {
+    PollR3SlowMoToggle();
+
     static bool wasSlowMo = false;
     if (!g_modState.slowMoEnabled && !wasSlowMo) return;
     if (!g_status.gWorldAddr) return;
@@ -725,10 +783,11 @@ void DumpScoutLog(const std::string& logPath) {
         }
     }
     DetectActiveCharacter();
+    RefreshAuraCache();
 
     std::ofstream out(logPath);
     if (!out) return;
-    out << "=== Kakarot Mod Menu UE4.21 Scout Log (v6.3) ===\n";
+    out << "=== Kakarot Mod Menu UE4.21 Scout Log (v7) ===\n";
     out << std::hex << std::uppercase;
     out << "ModuleBase   : 0x" << g_status.moduleBase << "\n";
     out << "GWorld       : 0x" << g_status.gWorldAddr << " (RVA: 0x" << (g_status.gWorldAddr ? g_status.gWorldAddr - g_status.moduleBase : 0) << ")\n";
@@ -739,6 +798,10 @@ void DumpScoutLog(const std::string& logPath) {
     out << std::dec;
     out << "DetectedChar : " << g_modState.detectedCharName << "\n";
     out << "CachedAuras  : " << g_cachedAuras.size() << "\n";
+    out << "BattleChars  : " << g_activeBattleChars.size() << "\n";
+    for (size_t i = 0; i < g_activeBattleChars.size() && i < 16; ++i) {
+        out << "  - " << g_activeBattleChars[i] << "\n";
+    }
     out.flush();
     g_status.statusMsg = "Wrote " + logPath + "!";
 }
@@ -750,7 +813,7 @@ void TickRuntime(float deltaSec, float totalSec) {
             g_gnamesRetryTimer = 1.5f;
             if (ScanDataSectionForGNames()) {
                 int found = (g_status.gWorldAddr ? 1 : 0) + (g_status.gObjectsAddr ? 1 : 0) + (g_status.gNamesAddr ? 1 : 0);
-                g_status.statusMsg = "v6.3 Ready (" + std::to_string(found) + "/3 globals verified)!";
+                g_status.statusMsg = "v7 Ready (" + std::to_string(found) + "/3 globals verified)!";
                 BootLog::Write("Late GNames lock succeeded! " + g_status.statusMsg);
                 g_modState.cacheDirty = true;
             }
@@ -776,6 +839,13 @@ void TickRuntime(float deltaSec, float totalSec) {
         DetectActiveCharacter();
     }
 
+    if (g_modState.alwaysOnSurge && !g_surgePSCs.empty()) {
+        // Keep Surge / HeatUp PSC visibility bit enabled while active
+        for (uintptr_t psc : g_surgePSCs) {
+            SafeWriteU8BitPOD(psc + 0x154, 0x01, 0x00); // USceneComponent::bVisible
+        }
+    }
+
     bool anyAssigned = false;
     for (const auto& s : g_modState.slots) {
         if (s.assignedPreset >= 0 && s.assignedPreset < static_cast<int>(g_modState.presets.size())) {
@@ -796,7 +866,7 @@ void TickRuntime(float deltaSec, float totalSec) {
     }
 
     int hits = 0;
-    for (const auto& cm : g_cachedAuras) {
+    for (auto& cm : g_cachedAuras) {
         int pidx = g_modState.slots[cm.slotIndex].assignedPreset;
         if (pidx < 0 || pidx >= static_cast<int>(g_modState.presets.size())) continue;
         const auto& pr = g_modState.presets[pidx];
@@ -813,8 +883,9 @@ void TickRuntime(float deltaSec, float totalSec) {
         } else if (cm.kind == TargetKind::ColorModule) {
             hits += SafePatchColorModulePOD(cm.obj, useCore, useOuter, useInt);
         } else if (cm.kind == TargetKind::SizeModule) {
-            if (std::fabs(pr.auraScale - 1.0f) > 0.01f) {
+            if (std::fabs(pr.auraScale - cm.lastAppliedScale) > 0.005f || std::fabs(pr.auraScale - 1.0f) > 0.01f) {
                 hits += SafeApplySizeModulePOD(cm.sizeArrData, cm.sizeCount, cm.origSizeVals, pr.auraScale);
+                cm.lastAppliedScale = pr.auraScale;
             }
         }
     }
