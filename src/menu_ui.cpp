@@ -209,10 +209,17 @@ void Render(float totalTimeSec) {
             ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "Live Sneak-Peek: %s", active.name.c_str());
             DrawAuraPreview(active, totalTimeSec);
 
-            if (ImGui::Button("Apply Preset to Selected Slot", ImVec2(-1, 30))) {
+            if (ImGui::Button("Apply to Selected Character Slot", ImVec2(-1, 28))) {
                 curSlot.assignedPreset = g_modState.selectedPreset;
                 g_modState.SaveCustomPresets("KakarotModMenu_presets.txt");
             }
+            if (ImGui::Button("Apply to ALL Active Player Auras (Current Fight)", ImVec2(-1, 28))) {
+                for (auto& sl : g_modState.slots) sl.assignedPreset = g_modState.selectedPreset;
+                g_modState.SaveCustomPresets("KakarotModMenu_presets.txt");
+            }
+            const auto& uest = UE4Bridge::GetStatus();
+            ImGui::TextDisabled("Live UE4 Aura Modules Patched: %d  (GObj:%s GName:%s)",
+                uest.lastAuraHits, uest.gObjectsAddr ? "OK" : "--", uest.gNamesAddr ? "OK" : "--");
 
             ImGui::Spacing();
             ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "Customize Colors, Style & Rainbow");
