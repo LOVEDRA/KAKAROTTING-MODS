@@ -24,14 +24,15 @@ jobs:
         with:
           arch: x64
 
-      - name: Compile version.dll
+      - name: Compile xinput1_3.dll
         shell: cmd
         run: |
           mkdir build
           cl.exe /nologo /LD /O2 /MT /EHsc /std:c++17 ^
             /Isrc /Ithird_party/imgui /Ithird_party/imgui/backends /Ithird_party/minhook/include ^
             src/dllmain.cpp ^
-            src/version_proxy.cpp ^
+            src/xinput_proxy.cpp ^
+            src/boot_log.cpp ^
             src/dx11_hook.cpp ^
             src/menu_ui.cpp ^
             src/ue4_bridge.cpp ^
@@ -45,11 +46,11 @@ jobs:
             third_party/minhook/src/hook.c ^
             third_party/minhook/src/trampoline.c ^
             third_party/minhook/src/hde/hde64.c ^
-            /link /DEF:src/version_proxy.def /OUT:build/version.dll ^
-            d3d11.lib dxgi.lib xinput.lib psapi.lib user32.lib gdi32.lib
+            /link /DEF:src/xinput_proxy.def /OUT:build/xinput1_3.dll ^
+            d3d11.lib dxgi.lib psapi.lib user32.lib gdi32.lib
 
       - name: Upload compiled DLL artifact
         uses: actions/upload-artifact@v4
         with:
           name: KakarotModMenu-Win64
-          path: build/version.dll
+          path: build/xinput1_3.dll
