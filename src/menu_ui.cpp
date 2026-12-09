@@ -120,10 +120,26 @@ void ApplyTheme() {
 }
 
 void Render(float totalTimeSec) {
-    if (!g_modState.menuOpen) return;
+    // 10-second startup toast banner so you instantly know the menu loaded
+    if (!g_modState.menuOpen) {
+        if (totalTimeSec < 10.0f) {
+            ImGui::SetNextWindowPos(ImVec2(16, 16), ImGuiCond_Always);
+            ImGui::SetNextWindowBgAlpha(0.78f);
+            ImGuiWindowFlags tf = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                  ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                  ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
+            if (ImGui::Begin("##KakarotToast", nullptr, tf)) {
+                ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.22f, 1.0f), "Kakarot Mod Menu Hub Ready");
+                ImGui::SameLine();
+                ImGui::Text("| Press INSERT or F1 (or LB+RB+Back)");
+            }
+            ImGui::End();
+        }
+        return;
+    }
 
     ImGui::SetNextWindowSize(ImVec2(820, 560), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("DBZ: Kakarot Mod Menu Hub  (INSERT or LB+RB+Back)", &g_modState.menuOpen)) {
+    if (!ImGui::Begin("DBZ: Kakarot Mod Menu Hub  (INSERT / F1  or  LB+RB+Back)", &g_modState.menuOpen)) {
         ImGui::End();
         return;
     }
@@ -162,6 +178,10 @@ void Render(float totalTimeSec) {
 
             if (ImGui::Button("Reset Slot to ~mods Default", ImVec2(-1, 0))) {
                 curSlot.assignedPreset = -1;
+                g_modState.SaveCustomPresets("KakarotModMenu_presets.txt");
+            }
+            if (ImGui::Button("Reset ALL Slots to ~mods Defaults", ImVec2(-1, 0))) {
+                for (auto& sl : g_modState.slots) sl.assignedPreset = -1;
                 g_modState.SaveCustomPresets("KakarotModMenu_presets.txt");
             }
 
