@@ -21,6 +21,7 @@ static int       g_fobjectOuterOffset  = 0x20;
 static uintptr_t g_cachedWorld         = 0;
 static uintptr_t g_cachedWorldSettings = 0;
 static size_t    g_timeDilationOff     = 0;
+static std::string g_worldSettingsCls  = "";
 
 enum class TargetKind : int {
     ColorModule  = 0,
@@ -140,7 +141,6 @@ static int SafePatchColorModulePOD(uintptr_t modObj, const float core[3], const 
     return patched;
 }
 
-// POD helper: inspect UMaterialInstanceConstant::VectorParameterValues and return parameter FName indices
 static bool SafeReadMatVecParamsPOD(uintptr_t matObj, uintptr_t* outArrData, int32_t* outArrNum, int32_t outNameIds[16]) {
     if (!FastValidPtr(matObj)) return false;
     __try {
@@ -173,7 +173,6 @@ static bool SafeReadMatVecParamsPOD(uintptr_t matObj, uintptr_t* outArrData, int
     return false;
 }
 
-// POD helper: write ONLY verified color/emissive/glow material parameters (preserves alpha & avoids white screen!)
 static int SafePatchMatVecIndicesPOD(uintptr_t arrData, const int indices[8], int count,
                                      const float core[3], const float outer[3], float intensity) {
     if (!FastValidPtr(arrData) || count <= 0) return 0;
@@ -186,7 +185,6 @@ static int SafePatchMatVecIndicesPOD(uintptr_t arrData, const int indices[8], in
             lc[0] = rgb[0] * intensity;
             lc[1] = rgb[1] * intensity;
             lc[2] = rgb[2] * intensity;
-            // Deliberately leave lc[3] (alpha) untouched so screen-fade/opacity never breaks!
             ++patched;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -324,7 +322,6 @@ static bool ScanDataSectionForGNames() {
     uintptr_t base = g_status.moduleBase;
     if (!base) return false;
 
-    // Fast path: check verified v2.1.2 GNames RVA first!
     if (KAKAROT_V212_GNAMES_RVA < g_status.moduleSize) {
         uintptr_t cand = base + KAKAROT_V212_GNAMES_RVA;
         uintptr_t ptr = 0, chunk0 = 0;
@@ -394,7 +391,7 @@ static void SafeScanInternal() {
 
     g_status.scanned = true;
     int found = (g_status.gWorldAddr ? 1 : 0) + (g_status.gObjectsAddr ? 1 : 0) + (g_status.gNamesAddr ? 1 : 0);
-    g_status.statusMsg = "v6.2 Ready (" + std::to_string(found) + "/3 globals verified)!";
+    g_status.statusMsg = "v6.3 Ready (" + std::to_string(found) + "/3 globals verified)!";
     BootLog::Write(g_status.statusMsg);
 }
 
@@ -488,16 +485,12 @@ static bool SlotMatchesAsset(const TargetSlot& sl, const std::string& name) {
 }
 
 static int FindSlotForAuraName(const std::string& name) {
-    // 1) If the currently SELECTED slot in the menu has a preset assigned and matches this asset, ALWAYS prioritize it!
-    //    (Zero scanner required: picking [Char] Goku (Base / Active) and clicking Apply works immediately!)
     if (g_modState.selectedSlot >= 0 && g_modState.selectedSlot < static_cast<int>(g_modState.slots.size())) {
         const auto& sel = g_modState.slots[g_modState.selectedSlot];
         if (sel.assignedPreset >= 0 && SlotMatchesAsset(sel, name)) {
             return g_modState.selectedSlot;
         }
     }
-
-    // 2) If active character was detected and has a Specific Character preset assigned, prioritize it
     if (!g_modState.detectedCharCode.empty()) {
         for (int s = 0; s < static_cast<int>(g_modState.slots.size()); ++s) {
             const auto& sl = g_modState.slots[s];
@@ -508,16 +501,12 @@ static int FindSlotForAuraName(const std::string& name) {
             }
         }
     }
-
-    // 3) Any assigned Specific Character slot that matches this asset (even without scanner!)
     for (int s = 0; s < static_cast<int>(g_modState.slots.size()); ++s) {
         const auto& sl = g_modState.slots[s];
         if (!sl.charCode.empty() && sl.assignedPreset >= 0 && SlotMatchesAsset(sl, name)) {
             return s;
         }
     }
-
-    // 4) Form / Global slots (only match if assigned)
     for (int s = 0; s < static_cast<int>(g_modState.slots.size()); ++s) {
         const auto& sl = g_modState.slots[s];
         if (sl.charCode.empty() && sl.assignedPreset >= 0 && SlotMatchesAsset(sl, name)) {
@@ -603,45 +592,91 @@ static void RefreshAuraCache() {
     });
 }
 
+// Resolve exact AWorldSettings::TimeDilation offset via UE4.21 UFloatProperty reflection!
+static size_t FindTimeDilationOffsetFromReflection() {
+    size_t foundOff = 0;
+    ForEachUObject([&](uintptr_t obj) {
+        if (foundOff) return;
+        if (GetUObjectName(obj) != "TimeDilation") return;
+        std::string cls = GetUObjectClassName(obj);
+        if (cls != "FloatProperty") return;
+        uintptr_t outer = GetUObjectOuter(obj);
+        if (!FastValidPtr(outer)) return;
+        std::string outerName = GetUObjectName(outer);
+        if (outerName.find("WorldSettings") == std::string::npos) return;
+        // UE4.21 UProperty::Offset_Internal is at +0x44 (check +0x44, +0x40, +0x48)
+        int32_t off44 = 0;
+        if (SafeReadI32(obj + 0x44, &off44) && off44 >= 0x200 && off44 <= 0x800) {
+            foundOff = static_cast<size_t>(off44);
+        }
+    });
+    return foundOff;
+}
+
 static void FindWorldSettingsNow(uintptr_t uworld) {
     g_cachedWorld = uworld;
     g_cachedWorldSettings = 0;
-    g_timeDilationOff = 0;
+    g_worldSettingsCls.clear();
 
+    // 1) Resolve exact TimeDilation offset from UE4 reflection once!
+    if (!g_timeDilationOff && g_status.gNamesAddr && g_gobjectsPtr) {
+        g_timeDilationOff = FindTimeDilationOffsetFromReflection();
+    }
+
+    // 2) Locate live WorldSettings (or subclass like ATWorldSettings) on PersistentLevel
     uintptr_t level = 0;
     if (SafeReadPtr(uworld + 0x30, &level) && FastValidPtr(level)) {
-        for (size_t off = 0x1C0; off <= 0x320; off += 8) {
+        for (size_t off = 0x1A0; off <= 0x360; off += 8) {
             uintptr_t cand = 0;
             if (!SafeReadPtr(level + off, &cand) || !FastValidPtr(cand)) continue;
-            if (g_status.gNamesAddr && GetUObjectClassName(cand) != "WorldSettings") continue;
-            for (size_t doff = 0x320; doff <= 0x560; doff += 4) {
+            std::string cls = GetUObjectClassName(cand);
+            if (cls.find("WorldSettings") == std::string::npos) continue;
+            g_cachedWorldSettings = cand;
+            g_worldSettingsCls = cls;
+            if (!g_timeDilationOff) {
+                for (size_t doff = 0x280; doff <= 0x600; doff += 4) {
+                    float f0 = 0, f1 = 0, f2 = 0;
+                    if (SafeReadF32(cand + doff, &f0) && SafeReadF32(cand + doff + 4, &f1) && SafeReadF32(cand + doff + 8, &f2)) {
+                        if (f0 > 0.05f && f0 <= 2.0f && std::fabs(f1 - 1.0f) < 0.001f && std::fabs(f2 - 1.0f) < 0.001f) {
+                            g_timeDilationOff = doff;
+                            break;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    // 3) Fallback: find active non-default WorldSettings instance in GUObjectArray
+    if (g_status.gNamesAddr && g_gobjectsPtr) {
+        ForEachUObject([&](uintptr_t obj) {
+            std::string cls = GetUObjectClassName(obj);
+            if (cls.find("WorldSettings") == std::string::npos) return;
+            std::string nm = GetUObjectName(obj);
+            if (nm.find("Default__") != std::string::npos) return;
+            // Prefer the instance whose Outer is PersistentLevel, or take the latest live instance
+            if (level && GetUObjectOuter(obj) == level) {
+                g_cachedWorldSettings = obj;
+                g_worldSettingsCls = cls;
+            } else if (!g_cachedWorldSettings) {
+                g_cachedWorldSettings = obj;
+                g_worldSettingsCls = cls;
+            }
+        });
+        if (g_cachedWorldSettings && !g_timeDilationOff) {
+            for (size_t doff = 0x280; doff <= 0x600; doff += 4) {
                 float f0 = 0, f1 = 0, f2 = 0;
-                if (SafeReadF32(cand + doff, &f0) && SafeReadF32(cand + doff + 4, &f1) && SafeReadF32(cand + doff + 8, &f2)) {
+                if (SafeReadF32(g_cachedWorldSettings + doff, &f0) &&
+                    SafeReadF32(g_cachedWorldSettings + doff + 4, &f1) &&
+                    SafeReadF32(g_cachedWorldSettings + doff + 8, &f2)) {
                     if (f0 > 0.05f && f0 <= 2.0f && std::fabs(f1 - 1.0f) < 0.001f && std::fabs(f2 - 1.0f) < 0.001f) {
-                        g_cachedWorldSettings = cand;
                         g_timeDilationOff = doff;
-                        return;
+                        break;
                     }
                 }
             }
         }
-    }
-
-    if (g_status.gNamesAddr && g_gobjectsPtr) {
-        ForEachUObject([&](uintptr_t obj) {
-            if (g_cachedWorldSettings) return;
-            if (GetUObjectClassName(obj) != "WorldSettings") return;
-            for (size_t doff = 0x320; doff <= 0x560; doff += 4) {
-                float f0 = 0, f1 = 0, f2 = 0;
-                if (SafeReadF32(obj + doff, &f0) && SafeReadF32(obj + doff + 4, &f1) && SafeReadF32(obj + doff + 8, &f2)) {
-                    if (f0 > 0.05f && f0 <= 2.0f && std::fabs(f1 - 1.0f) < 0.001f && std::fabs(f2 - 1.0f) < 0.001f) {
-                        g_cachedWorldSettings = obj;
-                        g_timeDilationOff = doff;
-                        return;
-                    }
-                }
-            }
-        });
     }
 }
 
@@ -686,21 +721,21 @@ void DumpScoutLog(const std::string& logPath) {
     if (g_status.gWorldAddr) {
         uintptr_t uworld = 0;
         if (SafeReadPtr(g_status.gWorldAddr, &uworld) && FastValidPtr(uworld)) {
-            if (!g_cachedWorldSettings) FindWorldSettingsNow(uworld);
+            FindWorldSettingsNow(uworld);
         }
     }
     DetectActiveCharacter();
 
     std::ofstream out(logPath);
     if (!out) return;
-    out << "=== Kakarot Mod Menu UE4.21 Scout Log (v6.2) ===\n";
+    out << "=== Kakarot Mod Menu UE4.21 Scout Log (v6.3) ===\n";
     out << std::hex << std::uppercase;
     out << "ModuleBase   : 0x" << g_status.moduleBase << "\n";
     out << "GWorld       : 0x" << g_status.gWorldAddr << " (RVA: 0x" << (g_status.gWorldAddr ? g_status.gWorldAddr - g_status.moduleBase : 0) << ")\n";
     out << "GUObjectArr  : 0x" << g_status.gObjectsAddr << " (RVA: 0x" << (g_status.gObjectsAddr ? g_status.gObjectsAddr - g_status.moduleBase : 0) << ")\n";
     out << "GNames       : 0x" << g_status.gNamesAddr << " (RVA: 0x" << (g_status.gNamesAddr ? g_status.gNamesAddr - g_status.moduleBase : 0) << ")"
         << " inline=" << (g_gnamesIsInline ? 1 : 0) << " strOff=0x" << g_fnameStrOffset << "\n";
-    out << "WorldSettings: 0x" << g_cachedWorldSettings << " TimeDilOff=0x" << g_timeDilationOff << "\n";
+    out << "WorldSettings: 0x" << g_cachedWorldSettings << " (" << g_worldSettingsCls << ") TimeDilOff=0x" << g_timeDilationOff << "\n";
     out << std::dec;
     out << "DetectedChar : " << g_modState.detectedCharName << "\n";
     out << "CachedAuras  : " << g_cachedAuras.size() << "\n";
@@ -715,7 +750,7 @@ void TickRuntime(float deltaSec, float totalSec) {
             g_gnamesRetryTimer = 1.5f;
             if (ScanDataSectionForGNames()) {
                 int found = (g_status.gWorldAddr ? 1 : 0) + (g_status.gObjectsAddr ? 1 : 0) + (g_status.gNamesAddr ? 1 : 0);
-                g_status.statusMsg = "v6.2 Ready (" + std::to_string(found) + "/3 globals verified)!";
+                g_status.statusMsg = "v6.3 Ready (" + std::to_string(found) + "/3 globals verified)!";
                 BootLog::Write("Late GNames lock succeeded! " + g_status.statusMsg);
                 g_modState.cacheDirty = true;
             }
