@@ -1,0 +1,55 @@
+name: Build Kakarot Mod Menu DLL
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-win64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch Dear ImGui & MinHook
+        shell: pwsh
+        run: |
+          mkdir third_party -Force
+          git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git third_party/imgui
+          git clone --depth 1 --branch v1.3.3 https://github.com/TsudaKageyu/minhook.git third_party/minhook
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile version.dll
+        shell: cmd
+        run: |
+          mkdir build
+          cl.exe /nologo /LD /O2 /MT /EHsc /std:c++17 ^
+            /Isrc /Ithird_party/imgui /Ithird_party/imgui/backends /Ithird_party/minhook/include ^
+            src/dllmain.cpp ^
+            src/version_proxy.cpp ^
+            src/dx11_hook.cpp ^
+            src/menu_ui.cpp ^
+            src/ue4_bridge.cpp ^
+            third_party/imgui/imgui.cpp ^
+            third_party/imgui/imgui_draw.cpp ^
+            third_party/imgui/imgui_tables.cpp ^
+            third_party/imgui/imgui_widgets.cpp ^
+            third_party/imgui/backends/imgui_impl_win32.cpp ^
+            third_party/imgui/backends/imgui_impl_dx11.cpp ^
+            third_party/minhook/src/buffer.c ^
+            third_party/minhook/src/hook.c ^
+            third_party/minhook/src/trampoline.c ^
+            third_party/minhook/src/hde/hde64.c ^
+            /link /DEF:src/version_proxy.def /OUT:build/version.dll ^
+            d3d11.lib dxgi.lib xinput.lib psapi.lib user32.lib gdi32.lib
+
+      - name: Upload compiled DLL artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KakarotModMenu-Win64
+          path: build/version.dll
