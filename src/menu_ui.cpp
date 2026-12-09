@@ -16,7 +16,7 @@ static ImU32 ToCol(const float rgb[3], float alpha) {
 static void DrawAuraPreview(const AuraPreset& p, float t) {
     ImVec2 avail = ImGui::GetContentRegionAvail();
     float w = (avail.x > 180.0f) ? avail.x : 180.0f;
-    float h = 185.0f;
+    float h = 175.0f;
     ImVec2 pos = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
@@ -28,24 +28,22 @@ static void DrawAuraPreview(const AuraPreset& p, float t) {
 
     float cx = pos.x + w * 0.5f;
     float baseY = pos.y + h * 0.86f;
-    float sizeMul = ((p.size == AuraSize::Small) ? 0.72f : (p.size == AuraSize::Big ? 1.18f : 0.98f)) * (0.7f + 0.3f * p.auraScale);
-    float radX = 48.0f * sizeMul;
-    float flameH = 118.0f * sizeMul;
+    float sizeMul = 0.72f + 0.28f * p.auraScale;
+    float radX = 46.0f * sizeMul;
+    float flameH = 112.0f * sizeMul;
     float glowVis = (p.intensity > 3.0f) ? 1.0f : (p.intensity / 3.0f);
     float flameVis = (p.flameIntensity > 3.0f) ? 1.0f : (p.flameIntensity / 3.0f);
 
-    // Outer halo rings
-    for (int r = 4; r >= 1; --r) {
-        float frac = r / 4.0f;
-        float pulse = 1.0f + 0.06f * std::sin(t * 7.0f + r);
-        dl->AddCircleFilled(
-            ImVec2(cx, baseY - flameH * 0.38f),
-            radX * (0.75f + frac * 0.85f) * pulse,
-            ToCol(p.outerRgb, 0.14f * (glowVis + flameVis) * 0.5f));
-    }
-
-    // Classic ki wave layer
+    // Classic DBZ Charge Aura layer
     if (p.style == AuraStyle::Classic || p.style == AuraStyle::Both) {
+        for (int r = 3; r >= 1; --r) {
+            float frac = r / 3.0f;
+            float pulse = 1.0f + 0.05f * std::sin(t * 7.0f + r);
+            dl->AddCircleFilled(
+                ImVec2(cx, baseY - flameH * 0.36f),
+                radX * (0.72f + frac * 0.78f) * pulse,
+                ToCol(p.outerRgb, 0.14f * glowVis));
+        }
         for (int i = 0; i < 9; ++i) {
             float fi = static_cast<float>(i) / 8.0f;
             float offset = (fi - 0.5f) * 2.0f;
@@ -55,50 +53,59 @@ static void DrawAuraPreview(const AuraPreset& p, float t) {
             ImVec2 pL(cx + offset * radX - 18.0f * sizeMul, baseY);
             ImVec2 pR(cx + offset * radX + 18.0f * sizeMul, baseY);
             ImVec2 pT(cx + offset * radX * 0.65f + sway, baseY - tipH);
-            dl->AddTriangleFilled(pL, pR, pT, ToCol(p.outerRgb, 0.28f * glowVis));
+            dl->AddTriangleFilled(pL, pR, pT, ToCol(p.outerRgb, 0.30f * glowVis));
+        }
+        for (int i = 0; i < 5; ++i) {
+            float fi = static_cast<float>(i) / 4.0f;
+            float offset = (fi - 0.5f) * 1.1f;
+            float tipH = flameH * 0.62f * (1.0f - std::fabs(offset) * 0.35f);
+            ImVec2 pL(cx + offset * radX * 0.50f - 9.0f * sizeMul, baseY);
+            ImVec2 pR(cx + offset * radX * 0.50f + 9.0f * sizeMul, baseY);
+            ImVec2 pT(cx + offset * radX * 0.30f, baseY - tipH);
+            dl->AddTriangleFilled(pL, pR, pT, ToCol(p.coreRgb, 0.48f * glowVis));
         }
     }
 
-    // Base-game Flame tongue layer
+    // Fire / Flame Aura layer (rising colored fire tongues like Surge / Unblockable Rage!)
     if (p.style == AuraStyle::Flame || p.style == AuraStyle::Both) {
-        for (int i = 0; i < 14; ++i) {
-            float fi = static_cast<float>(i) / 13.0f;
-            float offset = (fi - 0.5f) * 2.1f;
-            float phase = t * 9.0f + i * 1.37f;
-            float sway = std::sin(phase) * 12.0f;
-            float tipH = flameH * 1.08f * (1.0f - std::fabs(offset) * 0.38f) * (0.84f + 0.18f * std::sin(phase * 1.4f));
-            ImVec2 pL(cx + offset * radX - 11.0f * sizeMul, baseY);
-            ImVec2 pR(cx + offset * radX + 11.0f * sizeMul, baseY);
-            ImVec2 pT(cx + offset * radX * 0.60f + sway, baseY - tipH);
-            dl->AddTriangleFilled(pL, pR, pT, ToCol(p.outerRgb, 0.34f * flameVis));
+        for (int i = 0; i < 16; ++i) {
+            float fi = static_cast<float>(i) / 15.0f;
+            float offset = (fi - 0.5f) * 2.15f;
+            float phase = t * 10.5f + i * 1.43f;
+            float sway = std::sin(phase) * 13.0f;
+            float tipH = flameH * 1.10f * (1.0f - std::fabs(offset) * 0.36f) * (0.82f + 0.20f * std::sin(phase * 1.5f));
+            ImVec2 pL(cx + offset * radX - 10.0f * sizeMul, baseY);
+            ImVec2 pR(cx + offset * radX + 10.0f * sizeMul, baseY);
+            ImVec2 pT(cx + offset * radX * 0.58f + sway, baseY - tipH);
+            dl->AddTriangleFilled(pL, pR, pT, ToCol(p.flameOuterRgb, 0.36f * flameVis));
         }
-    }
-
-    // Bright inner core
-    for (int i = 0; i < 6; ++i) {
-        float fi = static_cast<float>(i) / 5.0f;
-        float offset = (fi - 0.5f) * 1.2f;
-        float phase = t * 9.5f + i * 1.7f;
-        float tipH = flameH * 0.68f * (1.0f - std::fabs(offset) * 0.35f) * (0.88f + 0.14f * std::cos(phase));
-        ImVec2 pL(cx + offset * radX * 0.55f - 10.0f * sizeMul, baseY);
-        ImVec2 pR(cx + offset * radX * 0.55f + 10.0f * sizeMul, baseY);
-        ImVec2 pT(cx + offset * radX * 0.35f + std::sin(phase) * 5.0f, baseY - tipH);
-        dl->AddTriangleFilled(pL, pR, pT, ToCol(p.coreRgb, 0.55f));
+        for (int i = 0; i < 7; ++i) {
+            float fi = static_cast<float>(i) / 6.0f;
+            float offset = (fi - 0.5f) * 1.2f;
+            float phase = t * 11.0f + i * 1.7f;
+            float tipH = flameH * 0.68f * (1.0f - std::fabs(offset) * 0.35f) * (0.88f + 0.14f * std::cos(phase));
+            ImVec2 pL(cx + offset * radX * 0.52f - 8.0f * sizeMul, baseY);
+            ImVec2 pR(cx + offset * radX * 0.52f + 8.0f * sizeMul, baseY);
+            ImVec2 pT(cx + offset * radX * 0.32f + std::sin(phase) * 6.0f, baseY - tipH);
+            dl->AddTriangleFilled(pL, pR, pT, ToCol(p.flameCoreRgb, 0.52f * flameVis));
+        }
     }
 
     // Rising ki sparks
-    for (int s = 0; s < 18; ++s) {
+    const float* sparkCol = (p.style == AuraStyle::Flame) ? p.flameOuterRgb : p.outerRgb;
+    const float* sparkCore = (p.style == AuraStyle::Flame) ? p.flameCoreRgb : p.coreRgb;
+    for (int s = 0; s < 16; ++s) {
         float life = std::fmod(t * (0.65f + (s % 5) * 0.15f) + s * 0.29f, 1.0f);
         float sx = cx + std::sin(s * 2.3f + life * 4.0f) * radX * 1.15f;
         float sy = baseY - life * flameH * 1.18f;
         float alpha = (1.0f - life) * 0.85f;
         float r = (1.5f + (s % 3) * 1.1f) * (1.0f - life * 0.4f);
-        dl->AddCircleFilled(ImVec2(sx, sy), r, ToCol((s % 2 == 0) ? p.coreRgb : p.outerRgb, alpha));
+        dl->AddCircleFilled(ImVec2(sx, sy), r, ToCol((s % 2 == 0) ? sparkCore : sparkCol, alpha));
     }
 
-    dl->AddEllipse(ImVec2(cx, baseY + 2.0f), ImVec2(radX * 1.05f, 8.0f), ToCol(p.outerRgb, 0.65f), 0.0f, 32, 2.0f);
+    dl->AddEllipse(ImVec2(cx, baseY + 2.0f), ImVec2(radX * 1.05f, 8.0f), ToCol(sparkCol, 0.65f), 0.0f, 32, 2.0f);
 
-    const char* styleTxt = (p.style == AuraStyle::Flame) ? "FLAME (DEFAULT)" : (p.style == AuraStyle::Classic ? "CLASSIC" : "BOTH (CLASSIC + FLAME)");
+    const char* styleTxt = (p.style == AuraStyle::Flame) ? "FIRE AURA ONLY" : (p.style == AuraStyle::Classic ? "CLASSIC AURA ONLY" : "BOTH (CLASSIC + FIRE)");
     char badge[112];
     std::snprintf(badge, sizeof(badge), "%s%s", styleTxt, p.isRainbow ? "  |  RAINBOW" : "");
     dl->AddText(ImVec2(pos.x + 10.0f, pos.y + 8.0f), IM_COL32(255, 224, 130, 235), badge);
@@ -142,7 +149,7 @@ void Render(float totalTimeSec) {
                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
             if (ImGui::Begin("##KakarotToast", nullptr, tf)) {
-                ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.22f, 1.0f), "Kakarot Mod Menu Hub v6.1");
+                ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.22f, 1.0f), "Kakarot Mod Menu Hub v6.2");
                 ImGui::SameLine();
                 ImGui::Text("| INSERT / F1 or LB+RB+Back");
             }
@@ -151,7 +158,7 @@ void Render(float totalTimeSec) {
         return;
     }
 
-    // Auto-pick the currently played character ONCE when opening the menu!
+    // Optional auto-pick ONLY if detected character is valid (never blocks manual selection!)
     if (!g_wasMenuOpen) {
         g_wasMenuOpen = true;
         if (!g_modState.detectedCharCode.empty()) {
@@ -168,8 +175,8 @@ void Render(float totalTimeSec) {
         }
     }
 
-    ImGui::SetNextWindowSize(ImVec2(860, 620), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("DBZ: Kakarot Mod Menu Hub v6.1  (INSERT / F1  or  LB+RB+Back)", &g_modState.menuOpen)) {
+    ImGui::SetNextWindowSize(ImVec2(880, 660), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("DBZ: Kakarot Mod Menu Hub v6.2  (INSERT / F1  or  LB+RB+Back)", &g_modState.menuOpen)) {
         ImGui::End();
         return;
     }
@@ -205,8 +212,8 @@ void Render(float totalTimeSec) {
             }
 
             TargetSlot& curSlot = g_modState.slots[g_modState.selectedSlot];
-            ImGui::TextDisabled("Target: %s%s", curSlot.ueAssetPrefix.c_str(),
-                curSlot.charCode.empty() ? "" : (" (" + curSlot.charCode + ")").c_str());
+            ImGui::TextDisabled("Classic: %s", curSlot.ueAssetPrefix.c_str());
+            ImGui::TextDisabled("Fire   : %s", curSlot.firePrefix.c_str());
             if (curSlot.assignedPreset < 0) {
                 ImGui::TextColored(ImVec4(0.6f, 0.9f, 0.6f, 1.0f), "Active: ~mods Default");
             } else {
@@ -214,15 +221,28 @@ void Render(float totalTimeSec) {
                     g_modState.presets[curSlot.assignedPreset].name.c_str());
             }
 
-            if (ImGui::Button("Reset Slot to ~mods Default", ImVec2(-1, 0))) {
+            if (ImGui::Button("Reset THIS Slot to ~mods Default", ImVec2(-1, 0))) {
                 curSlot.assignedPreset = -1;
                 g_modState.cacheDirty = true;
                 g_modState.SaveCustomPresets("KakarotModMenu_presets.txt");
             }
             if (ImGui::Button("Reset ALL Slots to ~mods Defaults", ImVec2(-1, 0))) {
-                for (auto& sl : g_modState.slots) sl.assignedPreset = -1;
-                g_modState.cacheDirty = true;
-                g_modState.SaveCustomPresets("KakarotModMenu_presets.txt");
+                ImGui::OpenPopup("ConfirmResetAll");
+            }
+            if (ImGui::BeginPopupModal("ConfirmResetAll", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+                ImGui::Text("Reset ALL character & form aura slots back to ~mods defaults?");
+                ImGui::Spacing();
+                if (ImGui::Button("Yes, Reset All", ImVec2(140, 0))) {
+                    for (auto& sl : g_modState.slots) sl.assignedPreset = -1;
+                    g_modState.cacheDirty = true;
+                    g_modState.SaveCustomPresets("KakarotModMenu_presets.txt");
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel", ImVec2(100, 0))) {
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndPopup();
             }
 
             ImGui::Spacing();
@@ -249,60 +269,87 @@ void Render(float totalTimeSec) {
             ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "Live Sneak-Peek: %s", active.name.c_str());
             DrawAuraPreview(active, totalTimeSec);
 
-            if (ImGui::Button("Apply to Selected Slot / Character", ImVec2(-1, 28))) {
+            if (ImGui::Button("Apply & Live-Update Selected Slot", ImVec2(-1, 28))) {
                 curSlot.assignedPreset = g_modState.selectedPreset;
                 g_modState.cacheDirty = true;
                 g_modState.SaveCustomPresets("KakarotModMenu_presets.txt");
             }
-            if (ImGui::Button("Apply to ALL Active Player Auras", ImVec2(-1, 26))) {
-                for (auto& sl : g_modState.slots) {
-                    if (sl.charCode.empty()) sl.assignedPreset = g_modState.selectedPreset;
-                }
-                g_modState.cacheDirty = true;
-                g_modState.SaveCustomPresets("KakarotModMenu_presets.txt");
+            ImGui::Checkbox("Live-Update Selected Slot While Editing Sliders", &g_modState.liveEditSlot);
+
+            if (ImGui::Button("Apply to ALL Slots (Requires Confirm)...", ImVec2(-1, 24))) {
+                ImGui::OpenPopup("ConfirmApplyAll");
             }
+            if (ImGui::BeginPopupModal("ConfirmApplyAll", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+                ImGui::Text("Apply '%s' to ALL Form Aura slots?", active.name.c_str());
+                ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.35f, 1.0f), "Warning: This will overwrite Piccolo, SSJ, Kaioken, etc.");
+                ImGui::Spacing();
+                if (ImGui::Button("Yes, Apply to ALL", ImVec2(150, 0))) {
+                    for (auto& sl : g_modState.slots) {
+                        if (sl.charCode.empty()) sl.assignedPreset = g_modState.selectedPreset;
+                    }
+                    g_modState.cacheDirty = true;
+                    g_modState.SaveCustomPresets("KakarotModMenu_presets.txt");
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel", ImVec2(100, 0))) {
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndPopup();
+            }
+
             const auto& uest = UE4Bridge::GetStatus();
             ImGui::TextDisabled("Live Patched Modules/Mats: %d  (GObj:%s GName:%s)",
                 uest.lastAuraHits, uest.gObjectsAddr ? "OK" : "--", uest.gNamesAddr ? "OK" : "--");
 
             ImGui::Spacing();
-            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "Style, Glow Intensity (up to 5.0) & Rainbow");
+            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "Aura Layers: Classic Charge + Fire Aura");
 
+            bool edited = false;
             int styleInt = static_cast<int>(active.style);
-            if (ImGui::RadioButton("Classic", &styleInt, 0)) active.style = AuraStyle::Classic;
+            if (ImGui::RadioButton("Classic Only", &styleInt, 0)) { active.style = AuraStyle::Classic; edited = true; }
             ImGui::SameLine();
-            if (ImGui::RadioButton("Flame (Default)", &styleInt, 1)) active.style = AuraStyle::Flame;
+            if (ImGui::RadioButton("Fire Aura Only", &styleInt, 1)) { active.style = AuraStyle::Flame; edited = true; }
             ImGui::SameLine();
-            if (ImGui::RadioButton("Both (Classic + Flame)", &styleInt, 2)) active.style = AuraStyle::Both;
+            if (ImGui::RadioButton("Both (Classic + Fire)", &styleInt, 2)) { active.style = AuraStyle::Both; edited = true; }
 
-            ImGui::Checkbox("Rainbow Nonstop Color Cycle", &active.isRainbow);
+            if (ImGui::Checkbox("Rainbow Nonstop Color Cycle", &active.isRainbow)) edited = true;
             if (active.isRainbow) {
-                ImGui::SliderFloat("Rainbow Speed", &active.rainbowSpd, 0.05f, 2.50f, "%.2fx");
+                if (ImGui::SliderFloat("Rainbow Speed", &active.rainbowSpd, 0.05f, 2.50f, "%.2fx")) edited = true;
             } else {
-                ImGui::ColorEdit3("Inner Core RGB", active.coreRgb);
-                ImGui::ColorEdit3("Outer Glow RGB", active.outerRgb);
+                if (active.style == AuraStyle::Classic || active.style == AuraStyle::Both) {
+                    if (ImGui::ColorEdit3("Classic Inner RGB", active.coreRgb)) edited = true;
+                    if (ImGui::ColorEdit3("Classic Outer RGB", active.outerRgb)) edited = true;
+                }
+                if (active.style == AuraStyle::Flame || active.style == AuraStyle::Both) {
+                    if (ImGui::ColorEdit3("Fire Inner RGB", active.flameCoreRgb)) edited = true;
+                    if (ImGui::ColorEdit3("Fire Outer RGB", active.flameOuterRgb)) edited = true;
+                }
             }
 
-            if (active.style == AuraStyle::Both) {
-                ImGui::SliderFloat("Classic Glow Intensity", &active.intensity, 0.20f, 5.00f, "%.2f");
-                ImGui::SliderFloat("Flame Glow Intensity",   &active.flameIntensity, 0.20f, 5.00f, "%.2f");
-            } else if (active.style == AuraStyle::Flame) {
-                ImGui::SliderFloat("Flame Glow Intensity",   &active.flameIntensity, 0.20f, 5.00f, "%.2f");
-                active.intensity = active.flameIntensity;
-            } else {
-                ImGui::SliderFloat("Classic Glow Intensity", &active.intensity, 0.20f, 5.00f, "%.2f");
-                active.flameIntensity = active.intensity;
+            if (active.style == AuraStyle::Classic || active.style == AuraStyle::Both) {
+                if (ImGui::SliderFloat("Classic Glow Intensity", &active.intensity, 0.20f, 5.00f, "%.2f")) edited = true;
             }
-            ImGui::SliderFloat("Aura Size Scale", &active.auraScale, 0.50f, 2.50f, "%.2fx");
+            if (active.style == AuraStyle::Flame || active.style == AuraStyle::Both) {
+                if (ImGui::SliderFloat("Fire Glow Intensity", &active.flameIntensity, 0.20f, 5.00f, "%.2f")) edited = true;
+            }
+            if (ImGui::SliderFloat("Aura Size Scale", &active.auraScale, 0.50f, 2.50f, "%.2fx")) edited = true;
+
+            if (edited && g_modState.liveEditSlot) {
+                curSlot.assignedPreset = g_modState.selectedPreset;
+                g_modState.cacheDirty = true;
+            }
 
             ImGui::Spacing();
             ImGui::InputText("New Preset Name", g_newPresetName, sizeof(g_newPresetName));
-            if (ImGui::Button("Save New Preset", ImVec2(-1, 0))) {
+            if (ImGui::Button("Save New Preset & Apply to Selected Slot", ImVec2(-1, 0))) {
                 AuraPreset copy = active;
                 copy.name = (g_newPresetName[0] != '\0') ? g_newPresetName : "Custom Aura";
                 copy.isCustom = true;
                 g_modState.presets.push_back(copy);
                 g_modState.selectedPreset = static_cast<int>(g_modState.presets.size()) - 1;
+                curSlot.assignedPreset = g_modState.selectedPreset;
+                g_modState.cacheDirty = true;
                 g_modState.SaveCustomPresets("KakarotModMenu_presets.txt");
             }
 

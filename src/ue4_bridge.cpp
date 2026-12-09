@@ -8,6 +8,7 @@
 #include <vector>
 #include <cstring>
 #include <cmath>
+#include <cctype>
 
 static UE4ScanStatus g_status;
 static uintptr_t g_gobjectsPtr         = 0;
@@ -22,16 +23,19 @@ static uintptr_t g_cachedWorldSettings = 0;
 static size_t    g_timeDilationOff     = 0;
 
 enum class TargetKind : int {
-    ColorModule = 0,
+    ColorModule  = 0,
     MaterialInst = 1,
-    SizeModule = 2
+    SizeModule   = 2
 };
 
 struct CachedAuraTarget {
     uintptr_t  obj;
     int        slotIndex;
     TargetKind kind;
-    bool       isFlamePS; // true if HeatUp / Flame / MaterialInstance
+    bool       isFlameLayer; // false = Classic Charge layer, true = Fire / Heat / Phase01 layer
+    uintptr_t  matVecArrData;
+    int        matVecIndices[8]; // ONLY verified color/emissive/glow parameter indices!
+    int        matVecCount;
     uintptr_t  sizeArrData;
     int        sizeCount;
     float      origSizeVals[24];
@@ -43,8 +47,10 @@ static float g_charDetectTimer   = 0.0f;
 static float g_slowMoCheckTimer  = 0.0f;
 static float g_gnamesRetryTimer  = 0.0f;
 
+// Verified Kakarot v2.1.2 RVAs from live KakarotModMenu_scout.log
 static constexpr uintptr_t KAKAROT_V212_GWORLD_RVA   = 0x566CEB8;
 static constexpr uintptr_t KAKAROT_V212_GOBJECTS_RVA = 0x55759F0;
+static constexpr uintptr_t KAKAROT_V212_GNAMES_RVA   = 0x535ADB8;
 
 static inline bool FastValidPtr(uintptr_t addr) {
     return (addr >= 0x100000 && addr <= 0x7FFFFFFFFFFF && (addr & 0x3) == 0);
@@ -134,10 +140,9 @@ static int SafePatchColorModulePOD(uintptr_t modObj, const float core[3], const 
     return patched;
 }
 
-// Patch UE4.21 UMaterialInstanceConstant::VectorParameterValues (drives Flame / HeatUp aura materials!)
-static int SafePatchMaterialInstancePOD(uintptr_t matObj, const float core[3], const float outer[3], float intensity) {
-    if (!FastValidPtr(matObj)) return 0;
-    int patched = 0;
+// POD helper: inspect UMaterialInstanceConstant::VectorParameterValues and return parameter FName indices
+static bool SafeReadMatVecParamsPOD(uintptr_t matObj, uintptr_t* outArrData, int32_t* outArrNum, int32_t outNameIds[16]) {
+    if (!FastValidPtr(matObj)) return false;
     __try {
         for (size_t off = 0x90; off <= 0x160; off += 8) {
             uintptr_t arrData = *reinterpret_cast<const uintptr_t*>(matObj + off);
@@ -146,31 +151,49 @@ static int SafePatchMaterialInstancePOD(uintptr_t matObj, const float core[3], c
             if (arrNum >= 1 && arrNum <= 16 && arrMax >= arrNum && arrMax <= 32 && FastValidPtr(arrData)) {
                 bool valid = true;
                 for (int i = 0; i < arrNum; ++i) {
+                    int32_t nameIdx = *reinterpret_cast<const int32_t*>(arrData + static_cast<size_t>(i) * 0x30);
                     const float* lc = reinterpret_cast<const float*>(arrData + static_cast<size_t>(i) * 0x30 + 0x10);
-                    if (!(lc[0] >= 0.0f && lc[0] <= 200.0f && lc[1] >= 0.0f && lc[1] <= 200.0f &&
-                          lc[2] >= 0.0f && lc[2] <= 200.0f && lc[3] >= 0.0f && lc[3] <= 20.0f)) {
+                    if (nameIdx <= 0 || nameIdx > 2000000 ||
+                        !(lc[0] >= -10.0f && lc[0] <= 200.0f && lc[1] >= -10.0f && lc[1] <= 200.0f &&
+                          lc[2] >= -10.0f && lc[2] <= 200.0f && lc[3] >= -10.0f && lc[3] <= 200.0f)) {
                         valid = false;
                         break;
                     }
+                    outNameIds[i] = nameIdx;
                 }
-                if (!valid) continue;
-                for (int i = 0; i < arrNum; ++i) {
-                    float* lc = reinterpret_cast<float*>(arrData + static_cast<size_t>(i) * 0x30 + 0x10);
-                    const float* rgb = (i % 2 == 0) ? outer : core;
-                    lc[0] = rgb[0] * intensity;
-                    lc[1] = rgb[1] * intensity;
-                    lc[2] = rgb[2] * intensity;
+                if (valid) {
+                    *outArrData = arrData;
+                    *outArrNum  = arrNum;
+                    return true;
                 }
-                ++patched;
-                break;
             }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return false;
+}
+
+// POD helper: write ONLY verified color/emissive/glow material parameters (preserves alpha & avoids white screen!)
+static int SafePatchMatVecIndicesPOD(uintptr_t arrData, const int indices[8], int count,
+                                     const float core[3], const float outer[3], float intensity) {
+    if (!FastValidPtr(arrData) || count <= 0) return 0;
+    int patched = 0;
+    __try {
+        for (int k = 0; k < count; ++k) {
+            int idx = indices[k];
+            float* lc = reinterpret_cast<float*>(arrData + static_cast<size_t>(idx) * 0x30 + 0x10);
+            const float* rgb = (k % 2 == 0) ? outer : core;
+            lc[0] = rgb[0] * intensity;
+            lc[1] = rgb[1] * intensity;
+            lc[2] = rgb[2] * intensity;
+            // Deliberately leave lc[3] (alpha) untouched so screen-fade/opacity never breaks!
+            ++patched;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     return patched;
 }
 
-// Capture baseline float lookup table from UParticleModuleSize / SizeScale for safe reversible scaling
 static bool SafeCaptureSizeModulePOD(uintptr_t modObj, uintptr_t* outArr, int* outCount, float outOrig[24]) {
     if (!FastValidPtr(modObj)) return false;
     __try {
@@ -227,6 +250,40 @@ static bool TestChunk0ForGNames(uintptr_t chunk0, int* outStrOff) {
     return false;
 }
 
+static std::string ToLowerStr(const std::string& s) {
+    std::string r = s;
+    for (char& c : r) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return r;
+}
+
+static bool IsColorParamName(const std::string& paramName) {
+    std::string lo = ToLowerStr(paramName);
+    if (lo.find("distort") != std::string::npos || lo.find("refract") != std::string::npos ||
+        lo.find("fade") != std::string::npos || lo.find("fog") != std::string::npos ||
+        lo.find("screen") != std::string::npos || lo.find("mask") != std::string::npos ||
+        lo.find("uv") != std::string::npos || lo.find("offset") != std::string::npos) {
+        return false;
+    }
+    return (lo.find("color") != std::string::npos || lo.find("col") != std::string::npos ||
+            lo.find("emissive") != std::string::npos || lo.find("tint") != std::string::npos ||
+            lo.find("glow") != std::string::npos || lo.find("rim") != std::string::npos ||
+            lo.find("core") != std::string::npos || lo.find("fire") != std::string::npos ||
+            lo.find("flame") != std::string::npos || lo.find("aura") != std::string::npos);
+}
+
+static bool IsScreenGlareAsset(const std::string& name) {
+    std::string lo = ToLowerStr(name);
+    return (lo.find("search_aura") != std::string::npos ||
+            lo.find("screen") != std::string::npos ||
+            lo.find("lens") != std::string::npos ||
+            lo.find("flare") != std::string::npos ||
+            lo.find("flash") != std::string::npos ||
+            lo.find("fog") != std::string::npos ||
+            lo.find("distort") != std::string::npos ||
+            lo.find("smoke") != std::string::npos ||
+            lo.find("dust") != std::string::npos);
+}
+
 static std::string ReadFName(int32_t nameIdx) {
     if (!g_status.gNamesAddr || nameIdx < 0 || nameIdx > 2000000) return "";
     uintptr_t arrayAddr = g_status.gNamesAddr;
@@ -266,6 +323,20 @@ static uintptr_t GetUObjectOuter(uintptr_t obj) {
 static bool ScanDataSectionForGNames() {
     uintptr_t base = g_status.moduleBase;
     if (!base) return false;
+
+    // Fast path: check verified v2.1.2 GNames RVA first!
+    if (KAKAROT_V212_GNAMES_RVA < g_status.moduleSize) {
+        uintptr_t cand = base + KAKAROT_V212_GNAMES_RVA;
+        uintptr_t ptr = 0, chunk0 = 0;
+        int so = 0;
+        if (SafeReadPtr(cand, &ptr) && SafeReadPtr(ptr, &chunk0) && TestChunk0ForGNames(chunk0, &so)) {
+            g_status.gNamesAddr = cand;
+            g_gnamesIsInline = false;
+            g_fnameStrOffset = so;
+            return true;
+        }
+    }
+
     auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     auto* nt  = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
     auto* sec = IMAGE_FIRST_SECTION(nt);
@@ -323,7 +394,7 @@ static void SafeScanInternal() {
 
     g_status.scanned = true;
     int found = (g_status.gWorldAddr ? 1 : 0) + (g_status.gObjectsAddr ? 1 : 0) + (g_status.gNamesAddr ? 1 : 0);
-    g_status.statusMsg = "v6.1 Ready (" + std::to_string(found) + "/3 globals verified)!";
+    g_status.statusMsg = "v6.2 Ready (" + std::to_string(found) + "/3 globals verified)!";
     BootLog::Write(g_status.statusMsg);
 }
 
@@ -394,7 +465,7 @@ static void DetectActiveCharacter() {
     uintptr_t pc = 0;
     if (!SafeReadPtr(lp0 + 0x30, &pc) || !FastValidPtr(pc)) return;
 
-    for (size_t off = 0x280; off <= 0x2E0; off += 8) {
+    for (size_t off = 0x260; off <= 0x320; off += 8) {
         uintptr_t pawn = 0;
         if (SafeReadPtr(pc + off, &pawn) && FastValidPtr(pawn)) {
             std::string pcls = GetUObjectClassName(pawn);
@@ -410,32 +481,62 @@ static void DetectActiveCharacter() {
     }
 }
 
+static bool SlotMatchesAsset(const TargetSlot& sl, const std::string& name) {
+    if (!sl.ueAssetPrefix.empty() && name.find(sl.ueAssetPrefix) != std::string::npos) return true;
+    if (!sl.firePrefix.empty() && name.find(sl.firePrefix) != std::string::npos) return true;
+    return false;
+}
+
 static int FindSlotForAuraName(const std::string& name) {
-    // 1) Active Specific Character override takes priority if assigned
+    // 1) If the currently SELECTED slot in the menu has a preset assigned and matches this asset, ALWAYS prioritize it!
+    //    (Zero scanner required: picking [Char] Goku (Base / Active) and clicking Apply works immediately!)
+    if (g_modState.selectedSlot >= 0 && g_modState.selectedSlot < static_cast<int>(g_modState.slots.size())) {
+        const auto& sel = g_modState.slots[g_modState.selectedSlot];
+        if (sel.assignedPreset >= 0 && SlotMatchesAsset(sel, name)) {
+            return g_modState.selectedSlot;
+        }
+    }
+
+    // 2) If active character was detected and has a Specific Character preset assigned, prioritize it
     if (!g_modState.detectedCharCode.empty()) {
         for (int s = 0; s < static_cast<int>(g_modState.slots.size()); ++s) {
             const auto& sl = g_modState.slots[s];
             if (!sl.charCode.empty() && sl.assignedPreset >= 0 &&
-                g_modState.detectedCharCode.find(sl.charCode) != std::string::npos) {
-                if (name.find(sl.ueAssetPrefix) != std::string::npos ||
-                    name.find("charge_aura") != std::string::npos ||
-                    name.find("dm_cmn_aura") != std::string::npos ||
-                    name.find("TrueFuseAura") != std::string::npos ||
-                    name.find("cmn_aura") != std::string::npos) {
-                    return s;
-                }
+                g_modState.detectedCharCode.find(sl.charCode) != std::string::npos &&
+                SlotMatchesAsset(sl, name)) {
+                return s;
             }
         }
     }
-    // 2) Form / Global slots
+
+    // 3) Any assigned Specific Character slot that matches this asset (even without scanner!)
     for (int s = 0; s < static_cast<int>(g_modState.slots.size()); ++s) {
         const auto& sl = g_modState.slots[s];
-        if (!sl.charCode.empty()) continue;
-        if (name.find(sl.ueAssetPrefix) != std::string::npos) {
+        if (!sl.charCode.empty() && sl.assignedPreset >= 0 && SlotMatchesAsset(sl, name)) {
+            return s;
+        }
+    }
+
+    // 4) Form / Global slots (only match if assigned)
+    for (int s = 0; s < static_cast<int>(g_modState.slots.size()); ++s) {
+        const auto& sl = g_modState.slots[s];
+        if (sl.charCode.empty() && sl.assignedPreset >= 0 && SlotMatchesAsset(sl, name)) {
             return s;
         }
     }
     return -1;
+}
+
+static bool IsFireAssetName(const std::string& name) {
+    std::string lo = ToLowerStr(name);
+    return (lo.find("heat") != std::string::npos ||
+            lo.find("flame") != std::string::npos ||
+            lo.find("fire") != std::string::npos ||
+            lo.find("phese01") != std::string::npos ||
+            lo.find("phase01") != std::string::npos ||
+            lo.find("sp_aura") != std::string::npos ||
+            lo.find("buff_aura") != std::string::npos ||
+            lo.find("powerup_aura") != std::string::npos);
 }
 
 static void RefreshAuraCache() {
@@ -446,34 +547,56 @@ static void RefreshAuraCache() {
         std::string cls = GetUObjectClassName(obj);
         if (cls == "ParticleModuleColor" || cls == "ParticleModuleColorOverLife" || cls == "ParticleModuleColorScaleOverLife") {
             std::string psName = GetOwnerParticleSystemName(obj);
-            if (psName.empty()) return;
+            if (psName.empty() || IsScreenGlareAsset(psName)) return;
             int s = FindSlotForAuraName(psName);
             if (s >= 0) {
-                bool isFlame = (psName.find("Heat") != std::string::npos || psName.find("heat") != std::string::npos || psName.find("Flame") != std::string::npos);
                 CachedAuraTarget t{};
-                t.obj = obj; t.slotIndex = s; t.kind = TargetKind::ColorModule; t.isFlamePS = isFlame;
+                t.obj = obj;
+                t.slotIndex = s;
+                t.kind = TargetKind::ColorModule;
+                t.isFlameLayer = IsFireAssetName(psName);
                 g_cachedAuras.push_back(t);
             }
         } else if (cls == "ParticleModuleSize" || cls == "ParticleModuleSizeScale" || cls == "ParticleModuleSizeMultiplyLife") {
             std::string psName = GetOwnerParticleSystemName(obj);
-            if (psName.empty()) return;
+            if (psName.empty() || IsScreenGlareAsset(psName)) return;
             int s = FindSlotForAuraName(psName);
             if (s >= 0) {
-                bool isFlame = (psName.find("Heat") != std::string::npos || psName.find("heat") != std::string::npos || psName.find("Flame") != std::string::npos);
                 CachedAuraTarget t{};
-                t.obj = obj; t.slotIndex = s; t.kind = TargetKind::SizeModule; t.isFlamePS = isFlame;
+                t.obj = obj;
+                t.slotIndex = s;
+                t.kind = TargetKind::SizeModule;
+                t.isFlameLayer = IsFireAssetName(psName);
                 if (SafeCaptureSizeModulePOD(obj, &t.sizeArrData, &t.sizeCount, t.origSizeVals)) {
                     g_cachedAuras.push_back(t);
                 }
             }
         } else if (cls == "MaterialInstanceConstant") {
             std::string mName = GetUObjectName(obj);
-            if (mName.find("Aura") != std::string::npos || mName.find("aura") != std::string::npos) {
-                int s = FindSlotForAuraName(mName);
-                if (s >= 0) {
+            if (mName.empty() || IsScreenGlareAsset(mName)) return;
+            if (mName.find("Aura") == std::string::npos && mName.find("aura") == std::string::npos) return;
+            int s = FindSlotForAuraName(mName);
+            if (s >= 0) {
+                uintptr_t arrData = 0;
+                int32_t arrNum = 0;
+                int32_t nameIds[16]{};
+                if (SafeReadMatVecParamsPOD(obj, &arrData, &arrNum, nameIds)) {
                     CachedAuraTarget t{};
-                    t.obj = obj; t.slotIndex = s; t.kind = TargetKind::MaterialInst; t.isFlamePS = true;
-                    g_cachedAuras.push_back(t);
+                    t.obj = obj;
+                    t.slotIndex = s;
+                    t.kind = TargetKind::MaterialInst;
+                    t.isFlameLayer = true;
+                    t.matVecArrData = arrData;
+                    t.matVecCount = 0;
+                    for (int i = 0; i < arrNum && t.matVecCount < 8; ++i) {
+                        std::string pName = ReadFName(nameIds[i]);
+                        if (IsColorParamName(pName)) {
+                            t.matVecIndices[t.matVecCount++] = i;
+                        }
+                    }
+                    if (t.matVecCount > 0) {
+                        g_cachedAuras.push_back(t);
+                    }
                 }
             }
         }
@@ -504,12 +627,10 @@ static void FindWorldSettingsNow(uintptr_t uworld) {
         }
     }
 
-    // Fallback: locate active WorldSettings directly in GUObjectArray
     if (g_status.gNamesAddr && g_gobjectsPtr) {
         ForEachUObject([&](uintptr_t obj) {
             if (g_cachedWorldSettings) return;
             if (GetUObjectClassName(obj) != "WorldSettings") return;
-            if (level && GetUObjectOuter(obj) != level) return;
             for (size_t doff = 0x320; doff <= 0x560; doff += 4) {
                 float f0 = 0, f1 = 0, f2 = 0;
                 if (SafeReadF32(obj + doff, &f0) && SafeReadF32(obj + doff + 4, &f1) && SafeReadF32(obj + doff + 8, &f2)) {
@@ -572,7 +693,7 @@ void DumpScoutLog(const std::string& logPath) {
 
     std::ofstream out(logPath);
     if (!out) return;
-    out << "=== Kakarot Mod Menu UE4.21 Scout Log (v6.1) ===\n";
+    out << "=== Kakarot Mod Menu UE4.21 Scout Log (v6.2) ===\n";
     out << std::hex << std::uppercase;
     out << "ModuleBase   : 0x" << g_status.moduleBase << "\n";
     out << "GWorld       : 0x" << g_status.gWorldAddr << " (RVA: 0x" << (g_status.gWorldAddr ? g_status.gWorldAddr - g_status.moduleBase : 0) << ")\n";
@@ -583,36 +704,18 @@ void DumpScoutLog(const std::string& logPath) {
     out << std::dec;
     out << "DetectedChar : " << g_modState.detectedCharName << "\n";
     out << "CachedAuras  : " << g_cachedAuras.size() << "\n";
-
-    // Sample up to 20 loaded Aura ParticleSystems / Materials for diagnostics
-    if (g_status.gNamesAddr && g_gobjectsPtr) {
-        int logged = 0;
-        out << "\n--- Loaded Aura Assets (Sample) ---\n";
-        ForEachUObject([&](uintptr_t obj) {
-            if (logged >= 20) return;
-            std::string cls = GetUObjectClassName(obj);
-            if (cls == "ParticleSystem" || cls == "MaterialInstanceConstant") {
-                std::string nm = GetUObjectName(obj);
-                if (nm.find("Aura") != std::string::npos || nm.find("aura") != std::string::npos || nm.find("PS_ACA_") != std::string::npos) {
-                    out << "  [" << cls << "] " << nm << "\n";
-                    ++logged;
-                }
-            }
-        });
-    }
     out.flush();
     g_status.statusMsg = "Wrote " + logPath + "!";
 }
 
 void TickRuntime(float deltaSec, float totalSec) {
-    // Auto-retry GNames if the game hadn't initialized it yet during DLL attach!
     if (!g_status.gNamesAddr) {
         g_gnamesRetryTimer -= deltaSec;
         if (g_gnamesRetryTimer <= 0.0f) {
             g_gnamesRetryTimer = 1.5f;
             if (ScanDataSectionForGNames()) {
                 int found = (g_status.gWorldAddr ? 1 : 0) + (g_status.gObjectsAddr ? 1 : 0) + (g_status.gNamesAddr ? 1 : 0);
-                g_status.statusMsg = "v6.1 Ready (" + std::to_string(found) + "/3 globals verified)!";
+                g_status.statusMsg = "v6.2 Ready (" + std::to_string(found) + "/3 globals verified)!";
                 BootLog::Write("Late GNames lock succeeded! " + g_status.statusMsg);
                 g_modState.cacheDirty = true;
             }
@@ -625,12 +728,13 @@ void TickRuntime(float deltaSec, float totalSec) {
             float h2 = h1 + 0.14f;
             ModState::HsvToRgb(h1, 0.55f, 1.0f, p.coreRgb);
             ModState::HsvToRgb(h2, 0.95f, 1.0f, p.outerRgb);
+            ModState::HsvToRgb(h1 + 0.05f, 0.60f, 1.0f, p.flameCoreRgb);
+            ModState::HsvToRgb(h2 + 0.05f, 0.98f, 1.0f, p.flameOuterRgb);
         }
     }
 
     UpdateSlowMo(deltaSec);
 
-    // Detect active character once per second
     g_charDetectTimer -= deltaSec;
     if (g_charDetectTimer <= 0.0f) {
         g_charDetectTimer = 1.0f;
@@ -644,7 +748,10 @@ void TickRuntime(float deltaSec, float totalSec) {
             break;
         }
     }
-    if (!anyAssigned || !g_status.gObjectsAddr || !g_status.gNamesAddr) return;
+    if (!anyAssigned || !g_status.gObjectsAddr || !g_status.gNamesAddr) {
+        g_status.lastAuraHits = 0;
+        return;
+    }
 
     g_cacheRefreshTimer -= deltaSec;
     if (g_modState.cacheDirty || g_cacheRefreshTimer <= 0.0f) {
@@ -659,16 +766,21 @@ void TickRuntime(float deltaSec, float totalSec) {
         if (pidx < 0 || pidx >= static_cast<int>(g_modState.presets.size())) continue;
         const auto& pr = g_modState.presets[pidx];
 
-        if (pr.style == AuraStyle::Classic && cm.isFlamePS) continue;
-        if (pr.style == AuraStyle::Flame   && !cm.isFlamePS && cm.kind != TargetKind::MaterialInst) continue;
+        if (pr.style == AuraStyle::Classic && cm.isFlameLayer) continue;
+        if (pr.style == AuraStyle::Flame   && !cm.isFlameLayer) continue;
 
-        float useInt = cm.isFlamePS ? pr.flameIntensity : pr.intensity;
+        const float* useCore  = cm.isFlameLayer ? pr.flameCoreRgb  : pr.coreRgb;
+        const float* useOuter = cm.isFlameLayer ? pr.flameOuterRgb : pr.outerRgb;
+        float        useInt   = cm.isFlameLayer ? pr.flameIntensity : pr.intensity;
+
         if (cm.kind == TargetKind::MaterialInst) {
-            hits += SafePatchMaterialInstancePOD(cm.obj, pr.coreRgb, pr.outerRgb, useInt);
+            hits += SafePatchMatVecIndicesPOD(cm.matVecArrData, cm.matVecIndices, cm.matVecCount, useCore, useOuter, useInt);
         } else if (cm.kind == TargetKind::ColorModule) {
-            hits += SafePatchColorModulePOD(cm.obj, pr.coreRgb, pr.outerRgb, useInt);
+            hits += SafePatchColorModulePOD(cm.obj, useCore, useOuter, useInt);
         } else if (cm.kind == TargetKind::SizeModule) {
-            hits += SafeApplySizeModulePOD(cm.sizeArrData, cm.sizeCount, cm.origSizeVals, pr.auraScale);
+            if (std::fabs(pr.auraScale - 1.0f) > 0.01f) {
+                hits += SafeApplySizeModulePOD(cm.sizeArrData, cm.sizeCount, cm.origSizeVals, pr.auraScale);
+            }
         }
     }
     g_status.lastAuraHits = hits;
