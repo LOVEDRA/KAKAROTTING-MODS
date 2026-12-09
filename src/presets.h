@@ -60,6 +60,29 @@ struct TargetSlot {
     int          assignedPreset = -1;
 };
 
+struct LiveFireConfig {
+    bool  enabled        = false;
+    int   styleIndex     = 0;     // 0..6 verified looping fire/surge PS assets
+    float coreRgb[3]     = { 0.96f, 0.98f, 1.00f }; // Default: Ultra Instinct Silver-White
+    float outerRgb[3]    = { 0.62f, 0.82f, 1.00f };
+    float intensity      = 1.85f;
+    float scale          = 1.00f;
+    bool  syncColorShift = false; // Sync with currently selected AuraPreset's color-shift mode
+    bool  dirtyRespawn   = false;
+};
+
+struct OutfitPartConfig {
+    bool  enabled    = false;
+    float rgb[3]     = { 1.0f, 1.0f, 1.0f };
+    float brightness = 1.0f;
+};
+
+struct OutfitStudioConfig {
+    int charFilterIdx = 0; // 0=Active Player, 1=Goku, 2=Piccolo, 3=Vegeta, 4=Gohan, 5=Trunks, 6=All Loaded
+    OutfitPartConfig parts[6]; // 0=Top/Gi, 1=Pants, 2=Belt/Obi, 3=Cloth/Cape, 4=Boots, 5=Turban/Hair
+    bool resetRequested = false;
+};
+
 struct ModState {
     bool  menuOpen        = false;
 
@@ -71,6 +94,15 @@ struct ModState {
     float comboSpeedScale    = 1.00f; // Melee / Combo attack montage speed (0.50x - 2.50x)
     float dodgeSpeedScale    = 1.00f; // Dodge / Flash-Step montage speed (0.50x - 2.50x)
     float moveSpeedScale     = 1.00f; // General Movement / Fly speed (0.50x - 2.50x)
+
+    // === v9.0 Combat & Difficulty Multipliers ===
+    float breakDamageMult    = 1.00f; // Live BuffTable Break/Stun damage multiplier (0.50x - 10.00x)
+
+    // === v9.0 Live Dual-Aura Fire Spawner ===
+    LiveFireConfig liveFire;
+
+    // === v9.0 Outfit / Attire Color Studio ===
+    OutfitStudioConfig outfit;
 
     bool  alwaysOnSurge   = false;
     int   selectedSlot    = 0;
@@ -204,7 +236,8 @@ struct ModState {
                 << p.intensity << "|" << (p.isRainbow ? 1 : 0) << "|" << p.rainbowSpd << "|"
                 << p.flameIntensity << "|" << p.auraScale << "|"
                 << p.flameCoreRgb[0] << "," << p.flameCoreRgb[1] << "," << p.flameCoreRgb[2] << "|"
-                << p.flameOuterRgb[0] << "," << p.flameOuterRgb[1] << "," << p.flameOuterRgb[2] << "\n";
+                << p.flameOuterRgb[0] << "," << p.flameOuterRgb[1] << "," << p.flameOuterRgb[2] << "|"
+                << p.colorShiftMode << "|" << p.customStopCount << "\n";
         }
         for (size_t i = 0; i < slots.size(); ++i) {
             if (slots[i].assignedPreset >= 0) {
@@ -245,6 +278,8 @@ struct ModState {
                             p.flameOuterRgb[k] = p.outerRgb[k];
                         }
                     }
+                    p.colorShiftMode  = (parts.size() >= 15) ? std::stoi(parts[14]) : (p.isRainbow ? 1 : 0);
+                    p.customStopCount = (parts.size() >= 16) ? std::stoi(parts[15]) : 3;
                     p.isCustom = true;
                     presets.push_back(p);
                 }
