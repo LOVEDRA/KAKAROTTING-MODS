@@ -34,7 +34,6 @@ static void DrawAuraPreview(const AuraPreset& p, float t) {
     float glowVis = (p.intensity > 3.0f) ? 1.0f : (p.intensity / 3.0f);
     float flameVis = (p.flameIntensity > 3.0f) ? 1.0f : (p.flameIntensity / 3.0f);
 
-    // Classic DBZ Charge Aura layer
     if (p.style == AuraStyle::Classic || p.style == AuraStyle::Both) {
         for (int r = 3; r >= 1; --r) {
             float frac = r / 3.0f;
@@ -66,7 +65,6 @@ static void DrawAuraPreview(const AuraPreset& p, float t) {
         }
     }
 
-    // Surge / Fire Aura layer
     if (p.style == AuraStyle::Flame || p.style == AuraStyle::Both) {
         for (int i = 0; i < 16; ++i) {
             float fi = static_cast<float>(i) / 15.0f;
@@ -148,7 +146,7 @@ void Render(float totalTimeSec) {
                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
             if (ImGui::Begin("##KakarotToast", nullptr, tf)) {
-                ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.22f, 1.0f), "Kakarot Mod Menu Hub v7");
+                ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.22f, 1.0f), "Kakarot Mod Menu Hub v8.2");
                 ImGui::SameLine();
                 ImGui::Text("| INSERT / F1 | R3 = Slow-Mo");
             }
@@ -174,7 +172,7 @@ void Render(float totalTimeSec) {
     }
 
     ImGui::SetNextWindowSize(ImVec2(900, 680), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("DBZ: Kakarot Mod Menu Hub v7  (INSERT / F1  |  R3 = Slow-Mo)", &g_modState.menuOpen)) {
+    if (!ImGui::Begin("DBZ: Kakarot Mod Menu Hub v8.2  (INSERT / F1  |  R3 = Slow-Mo)", &g_modState.menuOpen)) {
         ImGui::End();
         return;
     }
@@ -278,7 +276,6 @@ void Render(float totalTimeSec) {
                 g_modState.SaveCustomPresets("KakarotModMenu_presets.txt");
             }
             ImGui::Checkbox("Live-Update Selected Character While Moving Sliders", &g_modState.liveEditSlot);
-            ImGui::Checkbox("Always-On Surge / Fire Aura (Keep SP Fire Emitters Active)", &g_modState.alwaysOnSurge);
 
             const auto& uest = UE4Bridge::GetStatus();
             ImGui::TextDisabled("Live Patched Modules/Mats: %d  (GObj:%s GName:%s)",
@@ -295,9 +292,28 @@ void Render(float totalTimeSec) {
             ImGui::SameLine();
             if (ImGui::RadioButton("Both (Classic + Surge Fire)", &styleInt, 2)) { active.style = AuraStyle::Both; edited = true; }
 
-            if (ImGui::Checkbox("Rainbow Nonstop Color Cycle", &active.isRainbow)) edited = true;
-            if (active.isRainbow) {
-                if (ImGui::SliderFloat("Rainbow Speed", &active.rainbowSpd, 0.05f, 2.50f, "%.2fx")) edited = true;
+            const char* shiftModes[] = {
+                "Off (Static Colors)",
+                "Rainbow Nonstop Cycle",
+                "Custom: Whole Shift (All Together)",
+                "Custom: Inner -> Outer Wave",
+                "Custom: Outer -> Inner Wave",
+                "Custom: Pulse / Breathe Shift"
+            };
+            if (ImGui::Combo("Color-Shifting Effect", &active.colorShiftMode, shiftModes, 6)) {
+                active.isRainbow = (active.colorShiftMode > 0);
+                edited = true;
+            }
+            if (active.colorShiftMode > 0) {
+                if (ImGui::SliderFloat("Shift Speed", &active.rainbowSpd, 0.05f, 2.50f, "%.2fx")) edited = true;
+                if (active.colorShiftMode >= 2) {
+                    if (ImGui::SliderInt("Custom Color Count", &active.customStopCount, 2, 4)) edited = true;
+                    for (int ci = 0; ci < active.customStopCount; ++ci) {
+                        char lbl[32];
+                        std::snprintf(lbl, sizeof(lbl), "Shift Color %d", ci + 1);
+                        if (ImGui::ColorEdit3(lbl, active.customStops[ci])) edited = true;
+                    }
+                }
             } else {
                 if (active.style == AuraStyle::Classic || active.style == AuraStyle::Both) {
                     if (ImGui::ColorEdit3("Classic Inner RGB", active.coreRgb)) edited = true;
@@ -315,9 +331,10 @@ void Render(float totalTimeSec) {
             if (active.style == AuraStyle::Flame || active.style == AuraStyle::Both) {
                 if (ImGui::SliderFloat("Surge/Fire Glow Intensity", &active.flameIntensity, 0.20f, 5.00f, "%.2f")) edited = true;
             }
-            if (ImGui::SliderFloat("Safe Aura Size Scale", &active.auraScale, 0.50f, 2.00f, "%.2fx")) edited = true;
+            if (ImGui::SliderFloat("Aura Size Scale (Reversible)", &active.auraScale, 0.50f, 2.00f, "%.2fx")) edited = true;
 
-            if (edited && g_modState.liveEditSlot) {
+            // Only flag cacheDirty if the slot wasn't already assigned to this preset (prevents re-caching while dragging!)
+            if (edited && g_modState.liveEditSlot && curSlot.assignedPreset != g_modState.selectedPreset) {
                 curSlot.assignedPreset = g_modState.selectedPreset;
                 g_modState.cacheDirty = true;
             }
@@ -341,14 +358,36 @@ void Render(float totalTimeSec) {
 
         // ==================== TAB 2: COMBAT & SLOW-MO ====================
         if (ImGui::BeginTabItem("Combat & Slow-Mo")) {
-            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "Split-Second Toggleable Slow Motion");
-            ImGui::Checkbox("Enable Slow-Mo Now (Hotkeys: R3 Click or F2)", &g_modState.slowMoEnabled);
-            ImGui::Checkbox("R3 Click (Right Stick) Toggles Slow-Mo", &g_modState.r3SlowMoToggle);
-            ImGui::SliderFloat("Slow-Mo Speed", &g_modState.slowMoScale, 0.10f, 1.00f, "%.2fx");
+            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "Split-Second Slow Motion (R3 Click or F2)");
+            ImGui::Checkbox("Slow-Mo Active Now", &g_modState.slowMoEnabled);
+            ImGui::SameLine();
+            ImGui::Checkbox("R3 Click Toggles Slow-Mo", &g_modState.r3SlowMoToggle);
+
+            ImGui::SliderFloat("World / Enemy Slow-Mo Speed", &g_modState.slowMoScale, 0.10f, 1.00f, "%.2fx");
+            ImGui::SliderFloat("Your Speed During Slow-Mo", &g_modState.slowMoPlayerScale, 0.25f, 3.00f, "%.2fx");
+            ImGui::TextDisabled("Tip: 1.00x = pure reaction slow-mo (match world). 2.50x-3.00x = faster than your opponent!");
+            if (ImGui::Button("Preset: Pure Reaction Slow-Mo", ImVec2(230, 0))) {
+                g_modState.slowMoScale = 0.35f;
+                g_modState.slowMoPlayerScale = 1.00f;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Preset: Ultra Instinct (Fast Player)", ImVec2(250, 0))) {
+                g_modState.slowMoScale = 0.35f;
+                g_modState.slowMoPlayerScale = 2.60f;
+            }
 
             ImGui::Spacing();
-            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "Combo & Move Speed Tuning (Coming in v8)");
-            ImGui::SliderFloat("Combo Play-Rate Multiplier", &g_modState.comboSpeedScale, 0.50f, 2.50f, "%.2fx");
+            ImGui::Separator();
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "Independent Combat & Movement Speeds (Live UE4 Patch)");
+            ImGui::SliderFloat("Combo Attack Speed",      &g_modState.comboSpeedScale, 0.50f, 2.50f, "%.2fx");
+            ImGui::SliderFloat("Dodge / Flash-Step Speed",&g_modState.dodgeSpeedScale, 0.50f, 2.50f, "%.2fx");
+            ImGui::SliderFloat("General Movement / Fly",  &g_modState.moveSpeedScale,  0.50f, 2.50f, "%.2fx");
+            if (ImGui::Button("Reset All Speeds to 1.00x Default", ImVec2(260, 0))) {
+                g_modState.comboSpeedScale = 1.00f;
+                g_modState.dodgeSpeedScale = 1.00f;
+                g_modState.moveSpeedScale  = 1.00f;
+            }
             ImGui::EndTabItem();
         }
 
@@ -362,9 +401,14 @@ void Render(float totalTimeSec) {
             ImGui::Text("GUObjectArr : 0x%llX", static_cast<unsigned long long>(st.gObjectsAddr));
             ImGui::Text("GNames      : 0x%llX", static_cast<unsigned long long>(st.gNamesAddr));
             ImGui::Spacing();
-            if (ImGui::Button("Dump Live Pointers & Battle Fighters to KakarotModMenu_scout.log", ImVec2(-1, 32))) {
+            if (ImGui::Button("Quick Scout Log (KakarotModMenu_scout.log)", ImVec2(-1, 28))) {
                 UE4Bridge::DumpScoutLog("KakarotModMenu_scout.log");
             }
+            ImGui::Spacing();
+            if (ImGui::Button("MEGA DUMP (All Combat, Surge, Fire Aura, Outfit & Move Data)", ImVec2(-1, 36))) {
+                UE4Bridge::DumpScoutLog("KakarotModMenu_MEGA_scout.log");
+            }
+            ImGui::TextDisabled("Tip: Click MEGA DUMP once inside a battle to capture every offset for v9+ in one file!");
             ImGui::EndTabItem();
         }
 

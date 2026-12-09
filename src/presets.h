@@ -8,8 +8,8 @@
 
 enum class AuraStyle : int {
     Classic = 0,
-    Flame   = 1, // Surge / Fire / Unblockable-style flame aura
-    Both    = 2  // Classic + Surge/Fire together with independent colors & glow
+    Flame   = 1,
+    Both    = 2
 };
 
 enum class AuraSize : int {
@@ -30,37 +30,49 @@ struct AuraPreset {
     std::string assetTag;
     AuraStyle   style = AuraStyle::Both;
     AuraSize    size  = AuraSize::Both;
-    // Classic Charge Aura colors & glow
     float       coreRgb[3]       = { 1.0f, 1.0f, 1.0f };
     float       outerRgb[3]      = { 0.85f, 0.92f, 1.0f };
     float       intensity        = 1.35f; // Classic Glow Intensity (0.20 - 5.00)
-    // Surge / Fire Aura colors & glow
     float       flameCoreRgb[3]  = { 1.0f, 0.95f, 0.80f };
     float       flameOuterRgb[3] = { 1.0f, 0.35f, 0.08f };
     float       flameIntensity   = 1.50f; // Surge / Fire Glow Intensity (0.20 - 5.00)
-    float       auraScale        = 1.00f; // Safe character aura scale (0.50x - 2.00x)
+    float       auraScale        = 1.00f; // Safe reversible scale (0.50x - 2.00x)
     bool        isRainbow        = false;
+    int         colorShiftMode   = 0;    // 0=Off, 1=Rainbow, 2=Custom Whole Shift, 3=Inner->Outer Wave, 4=Outer->Inner Wave, 5=Pulse/Breathe
+    int         customStopCount  = 3;    // 2 to 4 custom colors
+    float       customStops[4][3] = {
+        { 0.10f, 0.78f, 1.00f },
+        { 0.65f, 0.15f, 1.00f },
+        { 1.00f, 0.82f, 0.12f },
+        { 1.00f, 0.18f, 0.22f }
+    };
     float       rainbowSpd       = 0.35f;
     bool        isCustom         = false;
 };
 
 struct TargetSlot {
     std::string  label;
-    std::string  ueAssetPrefix; // Primary Classic ParticleSystem prefix
-    std::string  firePrefix;    // Matching Surge / Fire / Heat material or PS prefix
-    std::string  charCode;      // UE4 cpl code (e.g. "cpl011" Piccolo, "cpl013" Cell)
+    std::string  ueAssetPrefix;
+    std::string  firePrefix;
+    std::string  charCode;
     SlotCategory category = SlotCategory::Hero;
-    bool         isEnemySlot = false; // Also matches enemy charge_sign_enemy when this char is in battle
-    int          assignedPreset = -1; // -1 = Keep ~mods default
+    bool         isEnemySlot = false;
+    int          assignedPreset = -1;
 };
 
 struct ModState {
     bool  menuOpen        = false;
-    bool  slowMoEnabled   = false;
-    bool  r3SlowMoToggle  = true;  // Click R3 for instant split-second Slow-Mo!
-    float slowMoScale     = 0.35f;
-    float comboSpeedScale = 1.00f;
-    bool  alwaysOnSurge   = false; // Keep Surge / Fire aura emitters active continuously
+
+    // === Slow-Mo & Split Combat Speeds ===
+    bool  slowMoEnabled      = false;
+    bool  r3SlowMoToggle     = true;  // Click R3 for instant split-second Slow-Mo
+    float slowMoScale        = 0.35f; // World / Enemy speed during Slow-Mo (0.10x - 1.00x)
+    float slowMoPlayerScale  = 1.00f; // Player speed relative to world in Slow-Mo (1.0 = match world, 2.5 = faster than opp)
+    float comboSpeedScale    = 1.00f; // Melee / Combo attack montage speed (0.50x - 2.50x)
+    float dodgeSpeedScale    = 1.00f; // Dodge / Flash-Step montage speed (0.50x - 2.50x)
+    float moveSpeedScale     = 1.00f; // General Movement / Fly speed (0.50x - 2.50x)
+
+    bool  alwaysOnSurge   = false;
     int   selectedSlot    = 0;
     int   selectedPreset  = 0;
     bool  liveEditSlot    = true;
@@ -73,7 +85,7 @@ struct ModState {
 
     void InitDefaults() {
         slots = {
-            // === HEROES (Base & Enemy versions where applicable) ===
+            // === HEROES ===
             { "Goku (Base)",                    "PS_skill_cmn_charge_aura", "aura_heat",            "cpl001", SlotCategory::Hero, false, -1 },
             { "Piccolo (Base + Enemy Piccolo)", "PS_ACA_PBase",             "MI_cmn_PBaseAura",     "cpl011", SlotCategory::Hero, true,  -1 },
             { "Vegeta (Base + Enemy Vegeta)",   "PS_skill_cmn_charge_aura", "aura_heat",            "cpl003", SlotCategory::Hero, true,  -1 },
@@ -122,7 +134,7 @@ struct ModState {
             p.flameOuterRgb[0]=for_; p.flameOuterRgb[1]=fog; p.flameOuterRgb[2]=fob;
             p.flameIntensity = fin;
             p.auraScale = 1.0f;
-            p.isRainbow = rb; p.rainbowSpd = rbs; p.isCustom = false;
+            p.isRainbow = rb; p.colorShiftMode = rb ? 1 : 0; p.rainbowSpd = rbs; p.isCustom = false;
             return p;
         };
 
@@ -144,6 +156,19 @@ struct ModState {
             mk("Frieza Imperial Gold",         "PS_skill_cpl005",  AuraStyle::Both,  1.00f,0.95f,0.65f, 0.95f,0.70f,0.08f, 1.45f,  1.00f,0.92f,0.55f, 0.98f,0.68f,0.05f, 1.80f),
             mk("Majin Buu Bubblegum Pink",     "cpl038B_Buff_aura",AuraStyle::Both,  1.00f,0.82f,0.92f, 0.98f,0.35f,0.72f, 1.50f,  1.00f,0.78f,0.90f, 0.96f,0.28f,0.68f, 1.75f)
         };
+    }
+
+    static void EvalCustomGradient(const AuraPreset& p, float phase, float outRgb[3]) {
+        int n = (p.customStopCount < 2) ? 2 : ((p.customStopCount > 4) ? 4 : p.customStopCount);
+        phase = std::fmod(phase, 1.0f);
+        if (phase < 0.0f) phase += 1.0f;
+        float scaled = phase * static_cast<float>(n);
+        int i0 = static_cast<int>(scaled) % n;
+        int i1 = (i0 + 1) % n;
+        float t = scaled - std::floor(scaled);
+        for (int k = 0; k < 3; ++k) {
+            outRgb[k] = p.customStops[i0][k] * (1.0f - t) + p.customStops[i1][k] * t;
+        }
     }
 
     static void HsvToRgb(float h, float s, float v, float outRgb[3]) {
