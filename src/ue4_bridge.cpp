@@ -7,14 +7,13 @@
 #include <iomanip>
 #include <vector>
 #include <cstring>
-#include <cctype>
 
 static UE4ScanStatus g_status;
-static uintptr_t g_gobjectsPtr = 0; // Address of FUObjectItem** Objects (inside FChunkedFixedUObjectArray)
-static uintptr_t g_gobjectsNum = 0; // Address of int32 NumElements
-static int       g_fobjectNameOffset = 0x18; // UE4.21 UObject::NamePrivate
-static int       g_fobjectOuterOffset = 0x20; // UE4.21 UObject::OuterPrivate
-static int       g_fobjectClassOffset = 0x10; // UE4.21 UObject::ClassPrivate
+static uintptr_t g_gobjectsPtr = 0;
+static uintptr_t g_gobjectsNum = 0;
+static int       g_fobjectClassOffset = 0x10;
+static int       g_fobjectNameOffset  = 0x18;
+static int       g_fobjectOuterOffset = 0x20;
 
 static bool IsReadablePtr(uintptr_t addr, size_t len = 8) {
     if (addr < 0x10000 || addr > 0x7FFFFFFFFFFF) return false;
@@ -26,6 +25,78 @@ static bool IsReadablePtr(uintptr_t addr, size_t len = 8) {
                p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY);
     if (!ok) return false;
     return (addr + len) <= (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
+}
+
+// === POD-only SEH helpers (zero C++ object unwinding -> zero MSVC C2712) ===
+static bool SafeReadPtr(uintptr_t addr, uintptr_t* outVal) {
+    __try {
+        *outVal = *reinterpret_cast<const uintptr_t*>(addr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool SafeReadI32(uintptr_t addr, int32_t* outVal) {
+    __try {
+        *outVal = *reinterpret_cast<const int32_t*>(addr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool SafeReadAscii(uintptr_t addr, char* outBuf, int maxLen) {
+    __try {
+        const char* str = reinterpret_cast<const char*>(addr);
+        int i = 0;
+        for (; i < maxLen - 1; ++i) {
+            char c = str[i];
+            if (c == '\0') break;
+            unsigned char uc = static_cast<unsigned char>(c);
+            if (uc < 0x20 || uc > 0x7E) return false;
+            outBuf[i] = c;
+        }
+        outBuf[i] = '\0';
+        return (i > 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static int SafePatchColorModulePOD(uintptr_t modObj, const float core[3], const float outer[3], float intensity) {
+    int patched = 0;
+    __try {
+        for (size_t off = 0x38; off <= 0xE8; off += 8) {
+            uintptr_t arrData = *reinterpret_cast<const uintptr_t*>(modObj + off);
+            int32_t   arrNum  = *reinterpret_cast<const int32_t*>(modObj + off + 8);
+            int32_t   arrMax  = *reinterpret_cast<const int32_t*>(modObj + off + 12);
+            if (arrNum >= 3 && arrNum <= 64 && arrMax >= arrNum && arrMax <= 128 &&
+                (arrNum % 3 == 0 || arrNum == 4 || arrNum == 6)) {
+                if (!IsReadablePtr(arrData, static_cast<size_t>(arrNum) * sizeof(float))) continue;
+                float* vals = reinterpret_cast<float*>(arrData);
+                bool looksLikeColor = true;
+                bool hasNonZero = false;
+                for (int k = 0; k < arrNum; ++k) {
+                    if (!(vals[k] >= 0.0f && vals[k] <= 100.0f)) { looksLikeColor = false; break; }
+                    if (vals[k] > 0.01f) hasNonZero = true;
+                }
+                if (!looksLikeColor || !hasNonZero) continue;
+
+                int stride = (arrNum % 3 == 0) ? 3 : 4;
+                int count = arrNum / stride;
+                for (int c = 0; c < count; ++c) {
+                    float t = (count > 1) ? (static_cast<float>(c) / static_cast<float>(count - 1)) : 0.0f;
+                    vals[c * stride + 0] = (core[0] * (1.0f - t) + outer[0] * t) * intensity;
+                    vals[c * stride + 1] = (core[1] * (1.0f - t) + outer[1] * t) * intensity;
+                    vals[c * stride + 2] = (core[2] * (1.0f - t) + outer[2] * t) * intensity;
+                }
+                ++patched;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return patched;
 }
 
 static uintptr_t FindPattern(uintptr_t base, size_t size, const uint8_t* pat, const char* mask, size_t startOff = 0) {
@@ -47,36 +118,27 @@ static uintptr_t FindPattern(uintptr_t base, size_t size, const uint8_t* pat, co
 
 static uintptr_t ResolveRip(uintptr_t instrAddr, int dispOff, int instrLen) {
     if (!instrAddr || !IsReadablePtr(instrAddr + dispOff, 4)) return 0;
-    int32_t rel = *reinterpret_cast<int32_t*>(instrAddr + dispOff);
+    int32_t rel = 0;
+    if (!SafeReadI32(instrAddr + dispOff, &rel)) return 0;
     return instrAddr + instrLen + rel;
 }
 
-// UE4.21 TNameEntryArray reader: GNames -> TNameEntryArray* -> Chunks[idx/16384][idx%16384] -> FNameEntry (AnsiName at +0x10)
 static std::string ReadFName(int32_t nameIdx) {
     if (!g_status.gNamesAddr || nameIdx < 0 || nameIdx > 2000000) return "";
-    __try {
-        uintptr_t gnamesPtr = *reinterpret_cast<uintptr_t*>(g_status.gNamesAddr);
-        if (!IsReadablePtr(gnamesPtr, 0x100)) return "";
-        int chunkIdx = nameIdx / 16384;
-        int withinIdx = nameIdx % 16384;
-        if (chunkIdx < 0 || chunkIdx >= 128) return "";
-        uintptr_t chunkPtr = *reinterpret_cast<uintptr_t*>(gnamesPtr + chunkIdx * 8);
-        if (!IsReadablePtr(chunkPtr + withinIdx * 8, 8)) return "";
-        uintptr_t entryPtr = *reinterpret_cast<uintptr_t*>(chunkPtr + withinIdx * 8);
-        if (!IsReadablePtr(entryPtr + 0x10, 32)) return "";
-        const char* str = reinterpret_cast<const char*>(entryPtr + 0x10);
-        // Validate printable ASCII
-        char buf[128]{};
-        for (int i = 0; i < 127; ++i) {
-            char c = str[i];
-            if (c == '\0') break;
-            if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) > 0x7E) return "";
-            buf[i] = c;
-        }
-        return std::string(buf);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return "";
-    }
+    uintptr_t gnamesPtr = 0;
+    if (!SafeReadPtr(g_status.gNamesAddr, &gnamesPtr) || !IsReadablePtr(gnamesPtr, 0x100)) return "";
+    int chunkIdx = nameIdx / 16384;
+    int withinIdx = nameIdx % 16384;
+    if (chunkIdx < 0 || chunkIdx >= 128) return "";
+    uintptr_t chunkPtr = 0;
+    if (!SafeReadPtr(gnamesPtr + static_cast<size_t>(chunkIdx) * 8, &chunkPtr)) return "";
+    if (!IsReadablePtr(chunkPtr + static_cast<size_t>(withinIdx) * 8, 8)) return "";
+    uintptr_t entryPtr = 0;
+    if (!SafeReadPtr(chunkPtr + static_cast<size_t>(withinIdx) * 8, &entryPtr)) return "";
+    if (!IsReadablePtr(entryPtr + 0x10, 32)) return "";
+    char buf[128]{};
+    if (!SafeReadAscii(entryPtr + 0x10, buf, sizeof(buf))) return "";
+    return std::string(buf);
 }
 
 static bool VerifyGNamesCandidate(uintptr_t addr) {
@@ -91,61 +153,40 @@ static bool VerifyGNamesCandidate(uintptr_t addr) {
 
 static std::string GetUObjectName(uintptr_t obj) {
     if (!IsReadablePtr(obj, 0x28)) return "";
-    __try {
-        int32_t idx = *reinterpret_cast<int32_t*>(obj + g_fobjectNameOffset);
-        return ReadFName(idx);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return "";
-    }
+    int32_t idx = 0;
+    if (!SafeReadI32(obj + g_fobjectNameOffset, &idx)) return "";
+    return ReadFName(idx);
 }
 
 static std::string GetUObjectClassName(uintptr_t obj) {
     if (!IsReadablePtr(obj, 0x28)) return "";
-    __try {
-        uintptr_t cls = *reinterpret_cast<uintptr_t*>(obj + g_fobjectClassOffset);
-        if (!cls) return "";
-        return GetUObjectName(cls);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return "";
-    }
+    uintptr_t cls = 0;
+    if (!SafeReadPtr(obj + g_fobjectClassOffset, &cls) || !cls) return "";
+    return GetUObjectName(cls);
 }
 
 static uintptr_t GetUObjectOuter(uintptr_t obj) {
     if (!IsReadablePtr(obj, 0x28)) return 0;
-    __try {
-        return *reinterpret_cast<uintptr_t*>(obj + g_fobjectOuterOffset);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
-    }
+    uintptr_t outer = 0;
+    if (!SafeReadPtr(obj + g_fobjectOuterOffset, &outer)) return 0;
+    return outer;
 }
 
 static bool VerifyGObjectsCandidate(uintptr_t objectsFieldAddr) {
     if (!IsReadablePtr(objectsFieldAddr, 0x20)) return false;
-    __try {
-        // In UE4.21 FChunkedFixedUObjectArray:
-        // +0x00: FUObjectItem** Objects
-        // +0x08: FUObjectItem*  PreAllocatedObjects
-        // +0x10: int32 MaxElements
-        // +0x14: int32 NumElements
-        // +0x18: int32 MaxChunks
-        // +0x1C: int32 NumChunks
-        uintptr_t chunks = *reinterpret_cast<uintptr_t*>(objectsFieldAddr);
-        int32_t maxEl = *reinterpret_cast<int32_t*>(objectsFieldAddr + 0x10);
-        int32_t numEl = *reinterpret_cast<int32_t*>(objectsFieldAddr + 0x14);
-        int32_t numCh = *reinterpret_cast<int32_t*>(objectsFieldAddr + 0x1C);
-        if (!IsReadablePtr(chunks, 8)) return false;
-        if (numEl < 5000 || numEl > 2500000 || maxEl < numEl || numCh < 1 || numCh > 128) return false;
-        uintptr_t chunk0 = *reinterpret_cast<uintptr_t*>(chunks);
-        if (!IsReadablePtr(chunk0, 0x30)) return false;
-        uintptr_t obj0 = *reinterpret_cast<uintptr_t*>(chunk0);
-        if (!IsReadablePtr(obj0, 0x28)) return false;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    uintptr_t chunks = 0, chunk0 = 0, obj0 = 0;
+    int32_t maxEl = 0, numEl = 0, numCh = 0;
+    if (!SafeReadPtr(objectsFieldAddr, &chunks)) return false;
+    if (!SafeReadI32(objectsFieldAddr + 0x10, &maxEl)) return false;
+    if (!SafeReadI32(objectsFieldAddr + 0x14, &numEl)) return false;
+    if (!SafeReadI32(objectsFieldAddr + 0x1C, &numCh)) return false;
+    if (!IsReadablePtr(chunks, 8)) return false;
+    if (numEl < 5000 || numEl > 2500000 || maxEl < numEl || numCh < 1 || numCh > 128) return false;
+    if (!SafeReadPtr(chunks, &chunk0) || !IsReadablePtr(chunk0, 0x30)) return false;
+    if (!SafeReadPtr(chunk0, &obj0) || !IsReadablePtr(obj0, 0x28)) return false;
+    return true;
 }
 
-// Find UTF-16LE string in module and find a RIP-relative LEA referencing it in .text
 static uintptr_t FindStringXref(uintptr_t base, size_t size, const wchar_t* wstr) {
     size_t wlen = wcslen(wstr);
     size_t blen = (wlen + 1) * 2;
@@ -159,7 +200,6 @@ static uintptr_t FindStringXref(uintptr_t base, size_t size, const wchar_t* wstr
         }
     }
     if (!strAddr) return 0;
-    // Scan for LEA reg, [rip + disp32] (48 8D xx / 4C 8D xx)
     for (size_t i = 0; i + 7 < size; ++i) {
         if ((data[i] == 0x48 || data[i] == 0x4C) && data[i + 1] == 0x8D && (data[i + 2] & 0xC7) == 0x05) {
             int32_t disp = *reinterpret_cast<const int32_t*>(data + i + 3);
@@ -180,19 +220,20 @@ static void SafeScanInternal() {
     g_status.moduleBase = reinterpret_cast<uintptr_t>(mi.lpBaseOfDll);
     g_status.moduleSize = static_cast<size_t>(mi.SizeOfImage);
 
-    // 1) GNames multi-signature scan with live "None"/"ByteProperty" verification
     struct Sig { const uint8_t* pat; const char* mask; int disp; int len; };
+
+    // 1) GNames
     const uint8_t gn1[] = { 0x48, 0x8B, 0x05, 0,0,0,0, 0x48, 0x85, 0xC0, 0x75, 0x5F };
     const uint8_t gn2[] = { 0x48, 0x89, 0x1D, 0,0,0,0, 0x48, 0x8B, 0x5C, 0x24, 0x20 };
     const uint8_t gn3[] = { 0x48, 0x8B, 0x05, 0,0,0,0, 0x48, 0x85, 0xC0, 0x75, 0, 0xB9 };
     const uint8_t gn4[] = { 0x48, 0x8B, 0x0D, 0,0,0,0, 0x48, 0x85, 0xC9, 0x75 };
     const uint8_t gn5[] = { 0x75, 0x09, 0x48, 0x8B, 0x05, 0,0,0,0, 0xEB };
     Sig gnSigs[] = {
-        { gn1, "xxx????xxxxx", 3, 7 },
-        { gn2, "xxx????xxxxx", 3, 7 },
+        { gn1, "xxx????xxxxx",  3, 7 },
+        { gn2, "xxx????xxxxx",  3, 7 },
         { gn3, "xxx????xxxx?x", 3, 7 },
-        { gn4, "xxx????xxxx", 3, 7 },
-        { gn5, "xxxxx????x", 5, 9 }
+        { gn4, "xxx????xxxx",   3, 7 },
+        { gn5, "xxxxx????x",    5, 9 }
     };
     for (const auto& s : gnSigs) {
         size_t off = 0;
@@ -209,7 +250,7 @@ static void SafeScanInternal() {
         if (g_status.gNamesAddr) break;
     }
 
-    // 2) GUObjectArray (FChunkedFixedUObjectArray::Objects) multi-signature scan with live verification
+    // 2) GUObjectArray
     const uint8_t go1[] = { 0x48, 0x8B, 0x05, 0,0,0,0, 0x48, 0x8B, 0x0C, 0xC8, 0x48, 0x8D, 0x04, 0xD1 };
     const uint8_t go2[] = { 0x48, 0x8B, 0x05, 0,0,0,0, 0x48, 0x8B, 0x0C, 0xC8, 0x48, 0x8D, 0x1C, 0xD1 };
     const uint8_t go3[] = { 0x48, 0x8B, 0x05, 0,0,0,0, 0x48, 0x8B, 0x0C, 0xC8 };
@@ -237,7 +278,7 @@ static void SafeScanInternal() {
         if (g_status.gObjectsAddr) break;
     }
 
-    // 3) GWorld multi-signature scan
+    // 3) GWorld
     const uint8_t gw1[] = { 0x48, 0x8B, 0x1D, 0,0,0,0, 0x48, 0x85, 0xDB, 0x74, 0, 0x41, 0xB0, 0x01 };
     const uint8_t gw2[] = { 0x48, 0x8B, 0x05, 0,0,0,0, 0x48, 0x3B, 0xC3, 0x48, 0x0F, 0x44 };
     const uint8_t gw3[] = { 0x48, 0x8B, 0x3D, 0,0,0,0, 0x48, 0x85, 0xFF, 0x0F, 0x84 };
@@ -265,30 +306,27 @@ static void SafeScanInternal() {
     BootLog::Write(g_status.statusMsg);
 }
 
-// Helper: walk GUObjectArray and invoke callback on each valid UObject*
 template <typename Fn>
 static void ForEachUObject(Fn&& cb) {
     if (!g_gobjectsPtr || !g_status.gNamesAddr) return;
-    __try {
-        uintptr_t chunks = *reinterpret_cast<uintptr_t*>(g_gobjectsPtr);
-        int32_t numEl = *reinterpret_cast<int32_t*>(g_gobjectsNum);
-        if (!IsReadablePtr(chunks, 8) || numEl <= 0 || numEl > 2500000) return;
-        const int32_t perChunk = 65536;
-        for (int32_t i = 0; i < numEl; ++i) {
-            int32_t cIdx = i / perChunk;
-            int32_t inIdx = i % perChunk;
-            uintptr_t chunk = *reinterpret_cast<uintptr_t*>(chunks + cIdx * 8);
-            if (!chunk) continue;
-            uintptr_t obj = *reinterpret_cast<uintptr_t*>(chunk + inIdx * 24);
-            if (obj && IsReadablePtr(obj, 0x30)) {
-                cb(obj);
-            }
+    uintptr_t chunks = 0;
+    int32_t numEl = 0;
+    if (!SafeReadPtr(g_gobjectsPtr, &chunks) || !SafeReadI32(g_gobjectsNum, &numEl)) return;
+    if (!IsReadablePtr(chunks, 8) || numEl <= 0 || numEl > 2500000) return;
+    const int32_t perChunk = 65536;
+    for (int32_t i = 0; i < numEl; ++i) {
+        int32_t cIdx = i / perChunk;
+        int32_t inIdx = i % perChunk;
+        uintptr_t chunk = 0;
+        if (!SafeReadPtr(chunks + static_cast<size_t>(cIdx) * 8, &chunk) || !chunk) continue;
+        uintptr_t obj = 0;
+        if (!SafeReadPtr(chunk + static_cast<size_t>(inIdx) * 24, &obj)) continue;
+        if (obj && IsReadablePtr(obj, 0x30)) {
+            cb(obj);
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
-// Check if a ParticleModuleColor / ColorOverLife belongs to a ParticleSystem matching prefix
 static std::string GetOwnerParticleSystemName(uintptr_t obj) {
     uintptr_t cur = GetUObjectOuter(obj);
     for (int depth = 0; depth < 6 && cur; ++depth) {
@@ -301,57 +339,10 @@ static std::string GetOwnerParticleSystemName(uintptr_t obj) {
     return "";
 }
 
-// Apply RGB tint to a UE4.21 UParticleModuleColor (StartColor FRawDistributionVector) or ColorOverLife lookup table
-static int PatchParticleColorModule(uintptr_t modObj, const std::string& cls, const float core[3], const float outer[3], float intensity) {
-    if (!IsReadablePtr(modObj, 0x120)) return 0;
-    int patched = 0;
-    __try {
-        // In UE4.21 UParticleModuleColor (starts after UParticleModule ~0x30):
-        // FRawDistributionVector has MinValue(float), MaxValue(float), MinValueVec(FVector 12B), MaxValueVec(FVector 12B),
-        // Distribution(UObject*), LookupTable (TArray<float> Values: Data* + Num + Max)
-        // Scan offsets 0x30..0xF0 for valid TArray<float> lookup tables (Num between 3 and 64, Data* readable)
-        // that contain normalized/HDR color floats (0.0..50.0).
-        for (size_t off = 0x38; off <= 0xE8; off += 8) {
-            uintptr_t arrData = *reinterpret_cast<uintptr_t*>(modObj + off);
-            int32_t   arrNum  = *reinterpret_cast<int32_t*>(modObj + off + 8);
-            int32_t   arrMax  = *reinterpret_cast<int32_t*>(modObj + off + 12);
-            if (arrNum >= 3 && arrNum <= 64 && arrMax >= arrNum && arrMax <= 128 && (arrNum % 3 == 0 || arrNum == 4 || arrNum == 6)) {
-                if (!IsReadablePtr(arrData, arrNum * sizeof(float))) continue;
-                float* vals = reinterpret_cast<float*>(arrData);
-                bool looksLikeColor = true;
-                bool hasNonZero = false;
-                for (int k = 0; k < arrNum; ++k) {
-                    if (!(vals[k] >= 0.0f && vals[k] <= 100.0f)) { looksLikeColor = false; break; }
-                    if (vals[k] > 0.01f) hasNonZero = true;
-                }
-                if (!looksLikeColor || !hasNonZero) continue;
-
-                // Rewrite RGB triplets smoothly blending core -> outer scaled by intensity
-                int stride = (arrNum % 3 == 0) ? 3 : 4;
-                int count = arrNum / stride;
-                for (int c = 0; c < count; ++c) {
-                    float t = (count > 1) ? (static_cast<float>(c) / static_cast<float>(count - 1)) : 0.0f;
-                    vals[c * stride + 0] = (core[0] * (1.0f - t) + outer[0] * t) * intensity;
-                    vals[c * stride + 1] = (core[1] * (1.0f - t) + outer[1] * t) * intensity;
-                    vals[c * stride + 2] = (core[2] * (1.0f - t) + outer[2] * t) * intensity;
-                }
-                ++patched;
-            }
-        }
-        (void)cls;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-    return patched;
-}
-
 namespace UE4Bridge {
 
 void Initialize() {
-    __try {
-        SafeScanInternal();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        g_status.statusMsg = "Scanner caught exception (safe fallback active).";
-    }
+    SafeScanInternal();
 }
 
 const UE4ScanStatus& GetStatus() {
@@ -372,7 +363,6 @@ void DumpScoutLog(const std::string& logPath) {
     out << "GNames      : 0x" << g_status.gNamesAddr
         << " (RVA: 0x" << (g_status.gNamesAddr ? (g_status.gNamesAddr - g_status.moduleBase) : 0) << ")\n";
 
-    // Dump string XREFs if any global is still 0 so we can lock it in 100% next turn
     if (!g_status.gNamesAddr || !g_status.gObjectsAddr || !g_status.gWorldAddr) {
         out << "\n--- String XREF Fallback Hints ---\n";
         const wchar_t* probes[] = { L"ByteProperty", L"SeamlessTravel FlushLevelStreaming", L"MaxObjectsNotConsideredByGC" };
@@ -400,7 +390,8 @@ void DumpScoutLog(const std::string& logPath) {
             std::string cls = GetUObjectClassName(obj);
             if (cls == "ParticleSystem") {
                 std::string name = GetUObjectName(obj);
-                if (name.find("ACA") != std::string::npos || name.find("aura") != std::string::npos || name.find("Aura") != std::string::npos || name.find("charge") != std::string::npos) {
+                if (name.find("ACA") != std::string::npos || name.find("aura") != std::string::npos ||
+                    name.find("Aura") != std::string::npos || name.find("charge") != std::string::npos) {
                     out << "  [PS] " << name << "\n";
                     ++psCount;
                 }
@@ -416,10 +407,8 @@ void DumpScoutLog(const std::string& logPath) {
 static float g_applyCooldown = 0.0f;
 
 void TickRuntime(float deltaSec, float totalSec) {
-    // Update Rainbow preset live RGB every frame
     bool anyRainbowActive = false;
-    for (size_t i = 0; i < g_modState.presets.size(); ++i) {
-        auto& p = g_modState.presets[i];
+    for (auto& p : g_modState.presets) {
         if (p.isRainbow) {
             float h1 = totalSec * p.rainbowSpd;
             float h2 = h1 + 0.14f;
@@ -428,7 +417,6 @@ void TickRuntime(float deltaSec, float totalSec) {
         }
     }
 
-    // Check if any slot has an active preset assigned
     bool anyAssigned = false;
     for (const auto& s : g_modState.slots) {
         if (s.assignedPreset >= 0 && s.assignedPreset < static_cast<int>(g_modState.presets.size())) {
@@ -441,7 +429,6 @@ void TickRuntime(float deltaSec, float totalSec) {
 
     g_applyCooldown -= deltaSec;
     if (g_applyCooldown > 0.0f) return;
-    // Throttle: 15 Hz for smooth Rainbow cycling, 1 Hz for static colors
     g_applyCooldown = anyRainbowActive ? 0.066f : 1.0f;
 
     int hits = 0;
@@ -457,7 +444,7 @@ void TickRuntime(float deltaSec, float totalSec) {
             if (slot.assignedPreset < 0 || slot.assignedPreset >= static_cast<int>(g_modState.presets.size())) continue;
             if (psName.find(slot.ueAssetPrefix) != std::string::npos) {
                 const auto& pr = g_modState.presets[slot.assignedPreset];
-                hits += PatchParticleColorModule(obj, cls, pr.coreRgb, pr.outerRgb, pr.intensity);
+                hits += SafePatchColorModulePOD(obj, pr.coreRgb, pr.outerRgb, pr.intensity);
                 break;
             }
         }
