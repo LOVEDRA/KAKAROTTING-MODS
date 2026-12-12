@@ -16,7 +16,7 @@ static ImU32 ToCol(const float rgb[3], float alpha) {
 static void DrawAuraPreview(const AuraPreset& p, float t) {
     ImVec2 avail = ImGui::GetContentRegionAvail();
     float w = (avail.x > 180.0f) ? avail.x : 180.0f;
-    float h = 150.0f;
+    float h = 148.0f;
     ImVec2 pos = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
@@ -30,7 +30,7 @@ static void DrawAuraPreview(const AuraPreset& p, float t) {
     float baseY = pos.y + h * 0.86f;
     float sizeMul = 0.74f + 0.26f * p.auraScale;
     float radX = 42.0f * sizeMul;
-    float flameH = 98.0f * sizeMul;
+    float flameH = 96.0f * sizeMul;
     float glowVis = (p.intensity > 3.0f) ? 1.0f : (p.intensity / 3.0f);
     float flameVis = (p.flameIntensity > 3.0f) ? 1.0f : (p.flameIntensity / 3.0f);
 
@@ -108,7 +108,7 @@ static void DrawAuraPreview(const AuraPreset& p, float t) {
     char badge[128];
     std::snprintf(badge, sizeof(badge), "%s%s%s", styleTxt,
         p.colorShiftMode > 0 ? " | SHIFT" : "",
-        g_modState.liveFire.enabled ? " | LIVE FIRE ON" : "");
+        (g_modState.liveFire.enabled || g_modState.liveFire.spawnOnEnemy) ? " | LIVE FIRE" : "");
     dl->AddText(ImVec2(pos.x + 10.0f, pos.y + 8.0f), IM_COL32(255, 224, 130, 235), badge);
 
     ImGui::Dummy(ImVec2(w, h));
@@ -150,9 +150,9 @@ void Render(float totalTimeSec) {
                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
             if (ImGui::Begin("##KakarotToast", nullptr, tf)) {
-                ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.22f, 1.0f), "Kakarot Mod Menu Hub v9.1");
+                ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.22f, 1.0f), "Kakarot Mod Menu Hub v9.2");
                 ImGui::SameLine();
-                ImGui::Text("| INSERT / F1 | R3 = Slow-Mo | Perfect Parry ON");
+                ImGui::Text("| INSERT / F1 | R3 = Slow-Mo | Parry + Vanish + Surge + 10x Barrage");
             }
             ImGui::End();
         }
@@ -175,8 +175,8 @@ void Render(float totalTimeSec) {
         }
     }
 
-    ImGui::SetNextWindowSize(ImVec2(940, 720), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("DBZ: Kakarot Mod Menu Hub v9.1  (INSERT / F1  |  R3 = Slow-Mo)", &g_modState.menuOpen)) {
+    ImGui::SetNextWindowSize(ImVec2(960, 740), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("DBZ: Kakarot Mod Menu Hub v9.2  (INSERT / F1  |  R3 = Slow-Mo)", &g_modState.menuOpen)) {
         ImGui::End();
         return;
     }
@@ -273,13 +273,14 @@ void Render(float totalTimeSec) {
             ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "Live Sneak-Peek: %s", active.name.c_str());
             DrawAuraPreview(active, totalTimeSec);
 
-            // === LIVE DUAL-AURA FIRE SPAWNER (v9.1: Auto-Activated + Visible!) ===
-            if (ImGui::CollapsingHeader("Always-On Fire Aura (Live Spawner - Layers Over Classic!)", ImGuiTreeNodeFlags_DefaultOpen)) {
+            // === LIVE DUAL-AURA FIRE SPAWNER (Independent Player vs Boss/Enemy Toggles!) ===
+            if (ImGui::CollapsingHeader("Live Fire Aura Spawner (Independent Player & Boss/Enemy Toggles)", ImGuiTreeNodeFlags_DefaultOpen)) {
                 ImGui::TextColored(ImVec4(0.45f, 1.0f, 0.55f, 1.0f), "Fire Status: %s", g_modState.liveFire.liveStatus.c_str());
-                if (ImGui::Checkbox("Enable Always-On Fire Aura (No Charging Needed)", &g_modState.liveFire.enabled)) {
+                if (ImGui::Checkbox("Player Fire Aura (Toggle On/Off)", &g_modState.liveFire.enabled)) {
                     g_modState.liveFire.dirtyRespawn = true;
                 }
-                if (ImGui::Checkbox("Also Spawn Fire Aura on Locked-On Enemy", &g_modState.liveFire.spawnOnEnemy)) {
+                ImGui::SameLine();
+                if (ImGui::Checkbox("Boss / Locked-On Enemy Fire Aura (Independent)", &g_modState.liveFire.spawnOnEnemy)) {
                     g_modState.liveFire.dirtyRespawn = true;
                 }
                 const char* fireStyles[] = {
@@ -403,70 +404,107 @@ void Render(float totalTimeSec) {
             ImGui::EndTabItem();
         }
 
-        // ==================== TAB 2: COMBAT, PARRY & SLOW-MO ====================
-        if (ImGui::BeginTabItem("Combat, Parry & Slow-Mo")) {
-            // === NEW v9.1: NATIVE PERFECT BLOCK / PARRY SYSTEM ===
-            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "Perfect Block / Parry System (Native MomentAvoid - Zero Stagger / Grab-Safe)");
-            ImGui::Checkbox("Enable Perfect Block / Parry (Zero Damage & Zero Stamina on Timed Guard)", &g_modState.parry.enabled);
-            ImGui::TextDisabled("Active Guard States Patched: %d  |  %s",
-                g_modState.parry.patchedGuardCount,
-                (g_modState.parry.activeSlowMoLeft > 0.0f) ? "PARRY SLOW-MO ACTIVE!" :
-                (g_modState.parry.activeStunLeft   > 0.0f) ? "PARRY STUN-COUNTER BOOST ACTIVE!" : "Ready (Tap Guard right before impact)");
+        // ==================== TAB 2: COMBAT, PARRY, SURGE & BARRAGE ====================
+        if (ImGui::BeginTabItem("Combat, Parry & Overdrive")) {
 
-            if (g_modState.parry.enabled) {
-                ImGui::SliderFloat("Parry Timing Window (sec)",     &g_modState.parry.parryWindowSec,   0.10f, 0.50f, "%.2fs");
-                ImGui::Checkbox("Trigger Perfect-Dodge Slow-Mo Burst on Parry", &g_modState.parry.parrySlowMo);
-                if (g_modState.parry.parrySlowMo) {
-                    ImGui::SliderFloat("Parry World Slow-Mo Speed", &g_modState.parry.parrySlowMoScale, 0.10f, 0.60f, "%.2fx");
-                    ImGui::SliderFloat("Parry Your Counter Speed",  &g_modState.parry.parryPlayerSpeed, 1.00f, 3.00f, "%.2fx");
-                    ImGui::SliderFloat("Parry Slow-Mo Duration",    &g_modState.parry.parrySlowMoDur,   0.20f, 1.20f, "%.2fs");
+            // 1. FULL-KI -> SURGE & EXTENDED/PERMANENT SURGE
+            if (ImGui::CollapsingHeader("Full-Ki -> Surge Bar Charge & Extended / Permanent Surge", ImGuiTreeNodeFlags_DefaultOpen)) {
+                ImGui::TextColored(ImVec4(0.45f, 0.95f, 1.0f, 1.0f), "Surge Gauge: %s", g_modState.surge.gaugeStatus.c_str());
+                ImGui::Checkbox("Hold Ki Charge (Y / Triangle) Builds Surge Bar", &g_modState.surge.fullKiToSurge);
+                if (g_modState.surge.fullKiToSurge) {
+                    ImGui::SliderFloat("Surge Charge Speed (units/sec)", &g_modState.surge.surgeChargeRate, 5.0f, 60.0f, "%.1f");
                 }
-                ImGui::SliderFloat("Parry Counter Stun / Break Boost", &g_modState.parry.parryStunMult, 1.00f, 10.00f, "%.2fx");
-                ImGui::TextDisabled("Uses Kakarot's native MomentAvoid i-frames so unblockables & grabs never stagger you, then chunks enemy stun!");
+                ImGui::Checkbox("Extended Surge Duration (Slower Drain)", &g_modState.surge.extendedSurge);
+                if (g_modState.surge.extendedSurge && !g_modState.surge.permanentSurge) {
+                    ImGui::SliderFloat("Surge Duration Multiplier", &g_modState.surge.surgeDurationMul, 1.00f, 10.00f, "%.1fx");
+                }
+                ImGui::Checkbox("Permanent Surge (Freeze Surge Bar While Active)", &g_modState.surge.permanentSurge);
             }
 
-            ImGui::Spacing();
-            ImGui::Separator();
-            ImGui::Spacing();
-
-            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "Split-Second Slow Motion (R3 Click or F2)");
-            ImGui::Checkbox("Slow-Mo Active Now", &g_modState.slowMoEnabled);
-            ImGui::SameLine();
-            ImGui::Checkbox("R3 Click Toggles Slow-Mo", &g_modState.r3SlowMoToggle);
-
-            ImGui::SliderFloat("World / Enemy Slow-Mo Speed", &g_modState.slowMoScale, 0.10f, 1.00f, "%.2fx");
-            ImGui::SliderFloat("Your Speed During Slow-Mo", &g_modState.slowMoPlayerScale, 0.25f, 3.00f, "%.2fx");
-            if (ImGui::Button("Preset: Pure Reaction Slow-Mo", ImVec2(230, 0))) {
-                g_modState.slowMoScale = 0.35f;
-                g_modState.slowMoPlayerScale = 1.00f;
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Preset: Ultra Instinct (Fast Player)", ImVec2(250, 0))) {
-                g_modState.slowMoScale = 0.35f;
-                g_modState.slowMoPlayerScale = 2.60f;
+            // 2. INSTANT Z-VANISH / FLASH-STEP RECOVERY
+            if (ImGui::CollapsingHeader("Instant Z-Vanish / Flash-Step Recovery (ATCharacterMoveParam)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                ImGui::Checkbox("Enable Instant Z-Vanish / Flash-Step Tweaks", &g_modState.vanish.enabled);
+                if (g_modState.vanish.enabled) {
+                    ImGui::SliderFloat("Step / Vanish Recovery Reduction", &g_modState.vanish.recoveryCutPct, 0.0f, 95.0f, "%.0f%%");
+                    ImGui::SliderFloat("Step / Vanish Dash Speed", &g_modState.vanish.vanishSpeedMult, 1.00f, 2.50f, "%.2fx");
+                    ImGui::TextDisabled("Cuts BattleStepStartWaitTime (+0x2CC) & BattleStepEndWaitTime (+0x2D4) for rapid anime vanish chains!");
+                }
             }
 
-            ImGui::Spacing();
-            ImGui::Separator();
-            ImGui::Spacing();
-            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "Independent Combat & Movement Speeds (Vanilla + Like a Dragon)");
-            ImGui::SliderFloat("Combo Attack Speed",      &g_modState.comboSpeedScale, 0.50f, 2.50f, "%.2fx");
-            ImGui::SliderFloat("Dodge / Flash-Step Speed",&g_modState.dodgeSpeedScale, 0.50f, 2.50f, "%.2fx");
-            ImGui::SliderFloat("General Movement / Fly",  &g_modState.moveSpeedScale,  0.50f, 2.50f, "%.2fx");
-            if (ImGui::Button("Reset All Speeds to 1.00x Default", ImVec2(260, 0))) {
-                g_modState.comboSpeedScale = 1.00f;
-                g_modState.dodgeSpeedScale = 1.00f;
-                g_modState.moveSpeedScale  = 1.00f;
+            // 3. DEDICATED-BUTTON 1x -> 10x KI BLAST BARRAGE
+            if (ImGui::CollapsingHeader("Dedicated-Button 1x -> 10x Ki Blast Barrage (Zero Melee Lag)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                ImGui::Checkbox("Enable 1x -> 10x Ki Blast Barrage Ramp", &g_modState.kiBarrage.enabled);
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.30f, 1.0f), "Live Ramp: %.2fx  (Ki Montages: %d)",
+                    g_modState.kiBarrage.currentMult, g_modState.kiBarrage.cachedKiCount);
+                if (g_modState.kiBarrage.enabled) {
+                    const char* combos[] = {
+                        "LB / L1 + Square (X)  [Recommended w/ Like a Dragon]",
+                        "LT / L2 + Square (X)",
+                        "RT / R2 + Square (X)"
+                    };
+                    ImGui::Combo("Barrage Trigger Combo", &g_modState.kiBarrage.triggerCombo, combos, 3);
+                    ImGui::SliderFloat("Max Barrage Speed", &g_modState.kiBarrage.maxSpeedMult, 2.0f, 10.0f, "%.1fx");
+                    ImGui::SliderFloat("Ramp-Up Time (1x -> Max)", &g_modState.kiBarrage.rampTimeSec, 0.40f, 4.00f, "%.2fs");
+                }
             }
 
-            ImGui::Spacing();
-            ImGui::Separator();
-            ImGui::Spacing();
-            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "Base Stun / Break Damage Multiplier (Live BuffTable Patch)");
-            ImGui::SliderFloat("Player Break / Stun Damage Multiplier", &g_modState.breakDamageMult, 0.50f, 10.00f, "%.2fx");
-            if (ImGui::Button("Reset Break Multiplier to 1.00x", ImVec2(240, 0))) {
-                g_modState.breakDamageMult = 1.00f;
+            // 4. TRUE ENEMY HP MULTIPLIER & BREAK MULTIPLIER
+            if (ImGui::CollapsingHeader("True Enemy HP Multiplier & Stun / Break Multiplier", ImGuiTreeNodeFlags_DefaultOpen)) {
+                ImGui::SliderFloat("True Enemy HP Multiplier (Full Player Damage!)", &g_modState.enemyHpMult, 1.00f, 20.00f, "%.1fx");
+                ImGui::TextDisabled("Scales enemy Max + Current HP once per battle (Scaled Enemies This Session: %d). Your damage numbers stay 100%% full!",
+                    g_modState.scaledEnemyCount);
+                ImGui::SliderFloat("Player Break / Stun Damage Multiplier", &g_modState.breakDamageMult, 0.50f, 10.00f, "%.2fx");
+                if (ImGui::Button("Reset Enemy HP & Break to 1.0x", ImVec2(240, 0))) {
+                    g_modState.enemyHpMult = 1.00f;
+                    g_modState.breakDamageMult = 1.00f;
+                }
             }
+
+            // 5. NATIVE PERFECT BLOCK / PARRY
+            if (ImGui::CollapsingHeader("Perfect Block / Parry System (Native MomentAvoid - Grab & Unblockable Safe)")) {
+                ImGui::Checkbox("Enable Perfect Block / Parry", &g_modState.parry.enabled);
+                ImGui::TextDisabled("Active Guard States Patched: %d  |  %s",
+                    g_modState.parry.patchedGuardCount,
+                    (g_modState.parry.activeSlowMoLeft > 0.0f) ? "PARRY SLOW-MO ACTIVE!" :
+                    (g_modState.parry.activeStunLeft   > 0.0f) ? "PARRY STUN-COUNTER BOOST ACTIVE!" : "Ready");
+                if (g_modState.parry.enabled) {
+                    ImGui::SliderFloat("Parry Timing Window (sec)",     &g_modState.parry.parryWindowSec,   0.10f, 0.50f, "%.2fs");
+                    ImGui::Checkbox("Trigger Slow-Mo Burst on Parry",   &g_modState.parry.parrySlowMo);
+                    if (g_modState.parry.parrySlowMo) {
+                        ImGui::SliderFloat("Parry World Slow-Mo Speed", &g_modState.parry.parrySlowMoScale, 0.10f, 0.60f, "%.2fx");
+                        ImGui::SliderFloat("Parry Your Counter Speed",  &g_modState.parry.parryPlayerSpeed, 1.00f, 3.00f, "%.2fx");
+                        ImGui::SliderFloat("Parry Slow-Mo Duration",    &g_modState.parry.parrySlowMoDur,   0.20f, 1.20f, "%.2fs");
+                    }
+                    ImGui::SliderFloat("Parry Counter Stun / Break Boost", &g_modState.parry.parryStunMult, 1.00f, 10.00f, "%.2fx");
+                }
+            }
+
+            // 6. SPLIT SLOW-MO & COMBAT SPEEDS
+            if (ImGui::CollapsingHeader("Split-Second Slow-Mo (R3 / F2) & Combat / Movement Speeds")) {
+                ImGui::Checkbox("Slow-Mo Active Now", &g_modState.slowMoEnabled);
+                ImGui::SameLine();
+                ImGui::Checkbox("R3 Click Toggles Slow-Mo", &g_modState.r3SlowMoToggle);
+                ImGui::SliderFloat("World / Enemy Slow-Mo Speed", &g_modState.slowMoScale, 0.10f, 1.00f, "%.2fx");
+                ImGui::SliderFloat("Your Speed During Slow-Mo",   &g_modState.slowMoPlayerScale, 0.25f, 3.00f, "%.2fx");
+                if (ImGui::Button("Pure Reaction Slow-Mo", ImVec2(190, 0))) {
+                    g_modState.slowMoScale = 0.35f; g_modState.slowMoPlayerScale = 1.00f;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Ultra Instinct (Fast Player)", ImVec2(220, 0))) {
+                    g_modState.slowMoScale = 0.35f; g_modState.slowMoPlayerScale = 2.60f;
+                }
+                ImGui::Separator();
+                ImGui::SliderFloat("Combo Attack Speed",       &g_modState.comboSpeedScale, 0.50f, 2.50f, "%.2fx");
+                ImGui::SliderFloat("Dodge / Flash-Step Speed", &g_modState.dodgeSpeedScale, 0.50f, 2.50f, "%.2fx");
+                ImGui::SliderFloat("General Movement / Fly",   &g_modState.moveSpeedScale,  0.50f, 2.50f, "%.2fx");
+                if (ImGui::Button("Reset All Speeds to 1.00x", ImVec2(210, 0))) {
+                    g_modState.comboSpeedScale = 1.00f;
+                    g_modState.dodgeSpeedScale = 1.00f;
+                    g_modState.moveSpeedScale  = 1.00f;
+                }
+            }
+
             ImGui::EndTabItem();
         }
 
@@ -533,13 +571,14 @@ void Render(float totalTimeSec) {
                 UE4Bridge::DumpScoutLog("KakarotModMenu_scout.log");
             }
             ImGui::Spacing();
-            if (ImGui::Button("MEGA DUMP (KakarotModMenu_MEGA_scout.log)", ImVec2(-1, 30))) {
-                UE4Bridge::DumpScoutLog("KakarotModMenu_MEGA_scout.log");
-            }
-            ImGui::Spacing();
-            if (ImGui::Button("DEEP COMBAT COMPONENT DUMP (KakarotModMenu_COMPONENTS_scout.log)", ImVec2(-1, 32))) {
+            if (ImGui::Button("DEEP COMBAT COMPONENT DUMP (KakarotModMenu_COMPONENTS_scout.log)", ImVec2(-1, 30))) {
                 UE4Bridge::DumpScoutLog("KakarotModMenu_COMPONENTS_scout.log");
             }
+            ImGui::Spacing();
+            if (ImGui::Button("DUMP LIVE BATTLE GAUGE MEMORY (KakarotModMenu_GAUGES_scout.log)", ImVec2(-1, 34))) {
+                UE4Bridge::DumpScoutLog("KakarotModMenu_GAUGES_scout.log");
+            }
+            ImGui::TextDisabled("Use DUMP LIVE BATTLE GAUGE MEMORY if Surge or Enemy HP ever needs exact offset fine-tuning!");
             ImGui::EndTabItem();
         }
 

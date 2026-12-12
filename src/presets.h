@@ -32,14 +32,14 @@ struct AuraPreset {
     AuraSize    size  = AuraSize::Both;
     float       coreRgb[3]       = { 1.0f, 1.0f, 1.0f };
     float       outerRgb[3]      = { 0.85f, 0.92f, 1.0f };
-    float       intensity        = 1.35f; // Classic Glow Intensity (0.20 - 5.00)
+    float       intensity        = 1.35f;
     float       flameCoreRgb[3]  = { 1.0f, 0.95f, 0.80f };
     float       flameOuterRgb[3] = { 1.0f, 0.35f, 0.08f };
-    float       flameIntensity   = 1.50f; // Surge / Fire Glow Intensity (0.20 - 5.00)
-    float       auraScale        = 1.00f; // Safe reversible scale (0.50x - 2.00x)
+    float       flameIntensity   = 1.50f;
+    float       auraScale        = 1.00f;
     bool        isRainbow        = false;
-    int         colorShiftMode   = 0;    // 0=Off, 1=Rainbow, 2=Custom Whole Shift, 3=Inner->Outer Wave, 4=Outer->Inner Wave, 5=Pulse/Breathe
-    int         customStopCount  = 3;    // 2 to 4 custom colors
+    int         colorShiftMode   = 0;
+    int         customStopCount  = 3;
     float       customStops[4][3] = {
         { 0.10f, 0.78f, 1.00f },
         { 0.65f, 0.15f, 1.00f },
@@ -61,30 +61,55 @@ struct TargetSlot {
 };
 
 struct LiveFireConfig {
-    bool  enabled        = false;
-    int   styleIndex     = 0;     // 0..6 verified looping fire/surge PS assets
-    float coreRgb[3]     = { 0.96f, 0.98f, 1.00f }; // Default: Ultra Instinct Silver-White
+    bool  enabled        = false; // Player Fire Aura (OFF by default)
+    bool  spawnOnEnemy   = false; // Independent Boss / Locked-On Enemy Fire Aura!
+    int   styleIndex     = 0;
+    float coreRgb[3]     = { 0.96f, 0.98f, 1.00f };
     float outerRgb[3]    = { 0.62f, 0.82f, 1.00f };
     float intensity      = 2.10f;
     float scale          = 1.00f;
-    bool  syncColorShift = false; // Sync with currently selected AuraPreset's color-shift mode
-    bool  spawnOnEnemy   = false; // Also attach a Fire Aura to locked-on enemy!
+    bool  syncColorShift = false;
     bool  dirtyRespawn   = false;
     std::string liveStatus = "OFF";
 };
 
 struct PerfectParryConfig {
-    bool  enabled           = true;  // Native ATActGuard MomentAvoid Perfect Parry!
-    float parryWindowSec    = 0.28f; // MomentAvoidTime window (0.10s - 0.50s)
-    bool  parrySlowMo       = true;  // Trigger brief Perfect-Dodge-style Slow-Mo on parry
-    float parrySlowMoScale  = 0.22f; // World speed during parry slow-mo
-    float parryPlayerSpeed  = 2.20f; // Your speed during parry slow-mo
-    float parrySlowMoDur    = 0.45f; // Duration of parry slow-mo burst (sec)
-    float parryStunMult     = 4.00f; // Counter-hit Stun / Break multiplier after parry (1.0x - 10.0x)
-    float parryStunDur      = 2.50f; // How long the counter stun boost lasts (sec)
+    bool  enabled           = true;
+    float parryWindowSec    = 0.28f;
+    bool  parrySlowMo       = true;
+    float parrySlowMoScale  = 0.22f;
+    float parryPlayerSpeed  = 2.20f;
+    float parrySlowMoDur    = 0.45f;
+    float parryStunMult     = 4.00f;
+    float parryStunDur      = 2.50f;
     int   patchedGuardCount = 0;
     float activeSlowMoLeft  = 0.0f;
     float activeStunLeft    = 0.0f;
+};
+
+// === v9.2 NEW CONFIGS ===
+struct VanishConfig {
+    bool  enabled         = false;
+    float recoveryCutPct  = 75.0f; // 0% - 95% reduction to BattleStepStart/EndWaitTime
+    float vanishSpeedMult = 1.45f; // 1.00x - 2.50x BattleStepStart/Loop/EndSpeed
+};
+
+struct KiBarrageConfig {
+    bool  enabled       = true;
+    int   triggerCombo  = 0;     // 0 = LB/L1 + Square(X), 1 = LT/L2 + Square(X), 2 = RT/R2 + Square(X)
+    float maxSpeedMult  = 10.0f; // 1.0x -> up to 10.0x ramp!
+    float rampTimeSec   = 1.80f; // Seconds to reach max barrage speed
+    float currentMult   = 1.00f; // Live readout
+    int   cachedKiCount = 0;
+};
+
+struct SurgePowerConfig {
+    bool  fullKiToSurge    = true;  // Hold Ki Charge (Y/Triangle) to build Surge bar!
+    float surgeChargeRate  = 18.0f; // Surge units per second while charging
+    bool  extendedSurge    = false; // Slow down Surge drain
+    float surgeDurationMul = 3.00f; // 1.0x - 10.0x longer Surge
+    bool  permanentSurge   = false; // Freeze Surge bar at max once active!
+    std::string gaugeStatus = "Auto-detecting (land 1 hit or enter Surge in battle)";
 };
 
 struct OutfitPartConfig {
@@ -94,8 +119,8 @@ struct OutfitPartConfig {
 };
 
 struct OutfitStudioConfig {
-    int charFilterIdx = 0; // 0=Active Player, 1=Goku, 2=Piccolo, 3=Vegeta, 4=Gohan, 5=Trunks, 6=All Loaded
-    OutfitPartConfig parts[6]; // 0=Top/Gi, 1=Pants, 2=Belt/Obi, 3=Cloth/Cape, 4=Boots, 5=Turban/Hair
+    int charFilterIdx = 0;
+    OutfitPartConfig parts[6];
     bool resetRequested = false;
 };
 
@@ -104,21 +129,26 @@ struct ModState {
 
     // === Slow-Mo & Split Combat Speeds ===
     bool  slowMoEnabled      = false;
-    bool  r3SlowMoToggle     = true;  // Click R3 for instant split-second Slow-Mo
-    float slowMoScale        = 0.35f; // World / Enemy speed during Slow-Mo (0.10x - 1.00x)
-    float slowMoPlayerScale  = 1.00f; // Player speed relative to world in Slow-Mo (1.0 = match world, 2.5 = faster than opp)
-    float comboSpeedScale    = 1.00f; // Melee / Combo attack montage speed (0.50x - 2.50x)
-    float dodgeSpeedScale    = 1.00f; // Dodge / Flash-Step montage speed (0.50x - 2.50x)
-    float moveSpeedScale     = 1.00f; // General Movement / Fly speed (0.50x - 2.50x)
+    bool  r3SlowMoToggle     = true;
+    float slowMoScale        = 0.35f;
+    float slowMoPlayerScale  = 1.00f;
+    float comboSpeedScale    = 1.00f;
+    float dodgeSpeedScale    = 1.00f;
+    float moveSpeedScale     = 1.00f;
 
-    // === v9.0/v9.1 Combat, Parry & Difficulty ===
-    float breakDamageMult    = 1.00f; // Live BuffTable Break/Stun damage multiplier (0.50x - 10.00x)
+    // === Combat, Parry, Enemy HP, Vanish, Ki Barrage, Surge ===
+    float breakDamageMult    = 1.00f;
+    float enemyHpMult        = 1.00f; // True Enemy HP Multiplier (1.0x - 20.0x, full player damage!)
+    int   scaledEnemyCount   = 0;
     PerfectParryConfig parry;
+    VanishConfig       vanish;
+    KiBarrageConfig    kiBarrage;
+    SurgePowerConfig   surge;
 
-    // === v9.1 Live Dual-Aura Fire Spawner ===
+    // === Live Dual-Aura Fire Spawner ===
     LiveFireConfig liveFire;
 
-    // === v9.0 Outfit / Attire Color Studio ===
+    // === Outfit / Attire Color Studio ===
     OutfitStudioConfig outfit;
 
     bool  alwaysOnSurge   = false;

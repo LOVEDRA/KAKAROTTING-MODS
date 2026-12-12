@@ -129,6 +129,19 @@ static bool SafeWriteU8(uintptr_t addr, uint8_t val) {
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+
+static bool SafeReadF64(uintptr_t addr, double* outVal) {
+    if (addr < 0x100000 || addr > 0x7FFFFFFFFFFF) return false;
+    __try { *outVal = *reinterpret_cast<const double*>(addr); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static bool SafeWriteF64(uintptr_t addr, double val) {
+    if (addr < 0x100000 || addr > 0x7FFFFFFFFFFF) return false;
+    __try { *reinterpret_cast<double*>(addr) = val; return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 static bool SafeReadAscii(uintptr_t addr, char* outBuf, int maxLen) {
     if (addr < 0x100000 || addr > 0x7FFFFFFFFFFF) return false;
     __try {
@@ -441,7 +454,7 @@ static void SafeScanInternal() {
 
     g_status.scanned = true;
     int found = (g_status.gWorldAddr ? 1 : 0) + (g_status.gObjectsAddr ? 1 : 0) + (g_status.gNamesAddr ? 1 : 0);
-    g_status.statusMsg = "v9.1 Ready (" + std::to_string(found) + "/3 globals verified)!";
+    g_status.statusMsg = "v9.2 Ready (" + std::to_string(found) + "/3 globals verified)!";
     BootLog::Write(g_status.statusMsg);
 }
 
@@ -479,6 +492,47 @@ static float   g_guardRefreshTimer  = 0.0f;
 static float   g_parryCooldown      = 0.0f;
 static float   g_guardRecentTimer   = 0.0f;
 static uint8_t g_lastPlayerActionId = 0;
+
+// ==================== v9.2 VERIFIED OFFSETS & CONTAINERS ====================
+static constexpr size_t OFF_CHAR_STATUS_CMP        = 0x8E0;
+static constexpr size_t OFF_CHAR_HEALTH_CMP        = 0x900;
+static constexpr size_t OFF_CHAR_SPARKING_CMP      = 0x980;
+static constexpr size_t OFF_CHAR_MOVE_STATE        = 0xF30;
+static constexpr size_t OFF_MOVESTATE_MOVEPARAM    = 0x200;
+static constexpr size_t OFF_MP_STEP_START_SPD      = 0x2B8;
+static constexpr size_t OFF_MP_STEP_LOOP_SPD       = 0x2BC;
+static constexpr size_t OFF_MP_STEP_END_SPD        = 0x2C0;
+static constexpr size_t OFF_MP_STEP_START_WAIT     = 0x2CC;
+static constexpr size_t OFF_MP_STEP_START_RATE     = 0x2D0;
+static constexpr size_t OFF_MP_STEP_END_WAIT       = 0x2D4;
+
+struct OrigMoveParamBackup {
+    float startSpd, loopSpd, endSpd;
+    float startWait, startRate, endWait;
+};
+static std::unordered_map<uintptr_t, OrigMoveParamBackup> g_origMoveParamMap;
+
+// Ki Blast Barrage (1x -> 10x)
+static std::vector<CachedMontage> g_cachedKiMontages;
+static std::unordered_map<uintptr_t, float> g_origKiMontageMap;
+static float g_kiBarrageHoldSec = 0.0f;
+static float g_kiCacheTimer     = 0.0f;
+
+// True Enemy HP Multiplier
+static std::unordered_map<uintptr_t, double> g_origEnemyHpBuffMap;
+static std::vector<uintptr_t>                g_cachedEnemyHpBuffAddrs;
+static std::unordered_map<uintptr_t, float>  g_scaledEnemyHpActors;
+static float g_enemyHpTimer     = 0.0f;
+static float g_lastEnemyHpMult  = 1.0f;
+
+// Full-Ki -> Surge & Extended / Permanent Surge
+static uintptr_t g_lastSparkComp    = 0;
+static size_t    g_sparkGaugeOff    = 0;
+static float     g_sparkGaugeMax    = 100.0f;
+static float     g_sparkPrevSnap[80]{};
+static bool      g_sparkHasSnap     = false;
+static float     g_sparkLastVal     = -1.0f;
+
 static int       g_processEventIdx        = -1;
 
 // Reflected SpawnEmitterAttached parameter offsets
@@ -980,14 +1034,33 @@ static void RefreshFireColorCache() {
 }
 
 static void UpdateLiveFireAura(float deltaSec) {
-    if (!g_modState.liveFire.enabled) {
-        if (g_spawnedFireComp) DespawnCurrentFireAura();
+    bool wantPlayer = g_modState.liveFire.enabled;
+    bool wantEnemy  = g_modState.liveFire.spawnOnEnemy;
+    if (!wantPlayer && !wantEnemy) {
+        if (g_spawnedFireComp || g_spawnedEnemyFireComp) DespawnCurrentFireAura();
         return;
     }
     if (!g_playerPawn || !g_defaultGameplayStatics || !g_fnSpawnEmitterAttached || g_processEventIdx < 0) return;
 
-    bool needSpawn = (!g_spawnedFireComp || g_spawnedFirePawn != g_playerPawn ||
-                      g_spawnedFireStyle != g_modState.liveFire.styleIndex || g_modState.liveFire.dirtyRespawn);
+    uintptr_t targetEnemy = 0;
+    if (wantEnemy) {
+        SafeReadPtr(g_playerPawn + OFF_CHAR_TARGET_PTR, &targetEnemy);
+        if (!FastValidPtr(targetEnemy) || targetEnemy == g_playerPawn) targetEnemy = 0;
+    }
+    if (!wantPlayer && g_spawnedFireComp) {
+        DespawnSingleFireComp(g_spawnedFireComp);
+        g_spawnedFirePawn = 0;
+    }
+    if (!wantEnemy && g_spawnedEnemyFireComp) {
+        DespawnSingleFireComp(g_spawnedEnemyFireComp);
+        g_spawnedEnemyFireActor = 0;
+    }
+
+    bool needPlayerSpawn = wantPlayer && (!g_spawnedFireComp || g_spawnedFirePawn != g_playerPawn ||
+                           g_spawnedFireStyle != g_modState.liveFire.styleIndex || g_modState.liveFire.dirtyRespawn);
+    bool needEnemySpawn  = wantEnemy && targetEnemy && (!g_spawnedEnemyFireComp || g_spawnedEnemyFireActor != targetEnemy ||
+                           g_spawnedFireStyle != g_modState.liveFire.styleIndex || g_modState.liveFire.dirtyRespawn);
+    bool needSpawn = (needPlayerSpawn || needEnemySpawn);
     if (needSpawn) {
         g_modState.liveFire.dirtyRespawn = false;
         DespawnCurrentFireAura();
@@ -1022,32 +1095,38 @@ static void UpdateLiveFireAura(float deltaSec) {
         if (!chosenPS) { chosenPS = fallbackPS; chosenName = fallbackName; }
 
         if (chosenPS) {
-            uintptr_t retComp = SpawnFireOnActorMesh(g_playerPawn, chosenPS, g_modState.liveFire.scale);
-            if (retComp) {
-                g_spawnedFireComp   = retComp;
-                g_spawnedFirePawn   = g_playerPawn;
-                g_spawnedFireStyle  = wantIdx;
-                g_spawnedFirePsName = chosenName;
-                SafeWriteU8(g_playerPawn + OFF_CHAR_AURA_ACTIVE, 1);
-                RefreshFireColorCache();
-                g_modState.liveFire.liveStatus = "ACTIVE (" + chosenName + ")";
-                BootLog::Write("Live Fire Aura spawned & activated: " + chosenName);
-            } else {
-                g_modState.liveFire.liveStatus = "Spawn failed (enter battle / try another style)";
-            }
-            if (g_modState.liveFire.spawnOnEnemy) {
-                uintptr_t targetEnemy = 0;
-                if (SafeReadPtr(g_playerPawn + OFF_CHAR_TARGET_PTR, &targetEnemy) && FastValidPtr(targetEnemy) && targetEnemy != g_playerPawn) {
-                    g_spawnedEnemyFireComp = SpawnFireOnActorMesh(targetEnemy, chosenPS, g_modState.liveFire.scale);
-                    g_spawnedEnemyFireActor = targetEnemy;
+            g_spawnedFireStyle  = wantIdx;
+            g_spawnedFirePsName = chosenName;
+            if (wantPlayer) {
+                uintptr_t retComp = SpawnFireOnActorMesh(g_playerPawn, chosenPS, g_modState.liveFire.scale);
+                if (retComp) {
+                    g_spawnedFireComp = retComp;
+                    g_spawnedFirePawn = g_playerPawn;
+                    SafeWriteU8(g_playerPawn + OFF_CHAR_AURA_ACTIVE, 1);
                 }
+            }
+            if (wantEnemy && targetEnemy) {
+                uintptr_t eComp = SpawnFireOnActorMesh(targetEnemy, chosenPS, g_modState.liveFire.scale);
+                if (eComp) {
+                    g_spawnedEnemyFireComp  = eComp;
+                    g_spawnedEnemyFireActor = targetEnemy;
+                    SafeWriteU8(targetEnemy + OFF_CHAR_AURA_ACTIVE, 1);
+                }
+            }
+            RefreshFireColorCache();
+            if (g_spawnedFireComp || g_spawnedEnemyFireComp) {
+                std::string who = (g_spawnedFireComp && g_spawnedEnemyFireComp) ? "Player + Enemy" :
+                                  (g_spawnedFireComp ? "Player" : "Boss/Enemy");
+                g_modState.liveFire.liveStatus = "ACTIVE [" + who + "] (" + chosenName + ")";
+            } else {
+                g_modState.liveFire.liveStatus = "Waiting for battle target / fighter...";
             }
         } else {
             g_modState.liveFire.liveStatus = "No fire ParticleSystem loaded in this map yet";
         }
     }
 
-    if (g_spawnedFireComp) {
+    if (g_spawnedFireComp || g_spawnedEnemyFireComp) {
         g_fireCacheTimer -= deltaSec;
         if (g_fireCacheTimer <= 0.0f) {
             g_fireCacheTimer = 4.0f;
@@ -1313,6 +1392,313 @@ static void PollR3SlowMoToggle() {
 }
 
 
+
+// ==================== v9.2 INSTANT Z-VANISH / FLASH-STEP RECOVERY ====================
+static void UpdateVanishRecovery(float /*deltaSec*/) {
+    static bool wasVanishEnabled = false;
+    if (!g_modState.vanish.enabled) {
+        if (wasVanishEnabled) {
+            wasVanishEnabled = false;
+            for (const auto& kv : g_origMoveParamMap) {
+                uintptr_t mp = kv.first;
+                const auto& b = kv.second;
+                SafeWriteF32(mp + OFF_MP_STEP_START_SPD,  b.startSpd);
+                SafeWriteF32(mp + OFF_MP_STEP_LOOP_SPD,   b.loopSpd);
+                SafeWriteF32(mp + OFF_MP_STEP_END_SPD,    b.endSpd);
+                SafeWriteF32(mp + OFF_MP_STEP_START_WAIT, b.startWait);
+                SafeWriteF32(mp + OFF_MP_STEP_START_RATE, b.startRate);
+                SafeWriteF32(mp + OFF_MP_STEP_END_WAIT,   b.endWait);
+            }
+        }
+        return;
+    }
+    if (!g_playerPawn) return;
+    uintptr_t moveState = 0, moveParam = 0;
+    if (!SafeReadPtr(g_playerPawn + OFF_CHAR_MOVE_STATE, &moveState) || !FastValidPtr(moveState)) return;
+    if (!SafeReadPtr(moveState + OFF_MOVESTATE_MOVEPARAM, &moveParam) || !FastValidPtr(moveParam)) return;
+
+    if (g_origMoveParamMap.find(moveParam) == g_origMoveParamMap.end()) {
+        OrigMoveParamBackup b{};
+        if (SafeReadF32(moveParam + OFF_MP_STEP_START_SPD,  &b.startSpd) &&
+            SafeReadF32(moveParam + OFF_MP_STEP_LOOP_SPD,   &b.loopSpd) &&
+            SafeReadF32(moveParam + OFF_MP_STEP_END_SPD,    &b.endSpd) &&
+            SafeReadF32(moveParam + OFF_MP_STEP_START_WAIT, &b.startWait) &&
+            SafeReadF32(moveParam + OFF_MP_STEP_START_RATE, &b.startRate) &&
+            SafeReadF32(moveParam + OFF_MP_STEP_END_WAIT,   &b.endWait)) {
+            g_origMoveParamMap[moveParam] = b;
+        }
+    }
+    auto it = g_origMoveParamMap.find(moveParam);
+    if (it == g_origMoveParamMap.end()) return;
+    wasVanishEnabled = true;
+
+    float waitScale = 1.0f - (g_modState.vanish.recoveryCutPct / 100.0f);
+    if (waitScale < 0.05f) waitScale = 0.05f;
+    float spdMul = g_modState.vanish.vanishSpeedMult;
+
+    SafeWriteF32(moveParam + OFF_MP_STEP_START_SPD,  it->second.startSpd  * spdMul);
+    SafeWriteF32(moveParam + OFF_MP_STEP_LOOP_SPD,   it->second.loopSpd   * spdMul);
+    SafeWriteF32(moveParam + OFF_MP_STEP_END_SPD,    it->second.endSpd    * spdMul);
+    SafeWriteF32(moveParam + OFF_MP_STEP_START_WAIT, it->second.startWait * waitScale);
+    SafeWriteF32(moveParam + OFF_MP_STEP_START_RATE, it->second.startRate * waitScale);
+    SafeWriteF32(moveParam + OFF_MP_STEP_END_WAIT,   it->second.endWait   * waitScale);
+}
+
+// ==================== v9.2 DEDICATED-BUTTON 1x -> 10x KI BLAST BARRAGE ====================
+static void RefreshKiBarrageCache() {
+    g_cachedKiMontages.clear();
+    if (!g_status.gObjectsAddr || !g_status.gNamesAddr || !g_montageRateOff) return;
+    ForEachUObject([&](uintptr_t obj) {
+        if (GetUObjectClassName(obj) != "AnimMontage") return;
+        std::string nm = ToLowerStr(GetUObjectName(obj));
+        if (nm.find("cmb_l_range") != std::string::npos || nm.find("kidan") != std::string::npos) {
+            float rate = 1.0f;
+            if (g_origKiMontageMap.find(obj) == g_origKiMontageMap.end()) {
+                if (SafeReadF32(obj + g_montageRateOff, &rate) && rate > 0.05f && rate < 10.0f) {
+                    g_origKiMontageMap[obj] = rate;
+                }
+            }
+            auto it = g_origKiMontageMap.find(obj);
+            if (it != g_origKiMontageMap.end()) {
+                g_cachedKiMontages.push_back({ obj, false, it->second });
+            }
+        }
+    });
+    g_modState.kiBarrage.cachedKiCount = static_cast<int>(g_cachedKiMontages.size());
+}
+
+static void UpdateKiBarrage(float deltaSec) {
+    if (!g_modState.kiBarrage.enabled) {
+        if (g_modState.kiBarrage.currentMult > 1.01f && g_montageRateOff) {
+            for (const auto& km : g_cachedKiMontages) SafeWriteF32(km.obj + g_montageRateOff, km.origRate);
+            g_modState.kiBarrage.currentMult = 1.0f;
+            g_kiBarrageHoldSec = 0.0f;
+        }
+        return;
+    }
+
+    g_kiCacheTimer -= deltaSec;
+    if (g_cachedKiMontages.empty() || g_kiCacheTimer <= 0.0f) {
+        g_kiCacheTimer = 3.5f;
+        RefreshKiBarrageCache();
+    }
+
+    bool comboHeld = false;
+    for (DWORD i = 0; i < 4; ++i) {
+        XINPUT_STATE xs{};
+        if (XInputProxy::GetStateDirect(i, &xs) == ERROR_SUCCESS) {
+            bool sqDown = (xs.Gamepad.wButtons & XINPUT_GAMEPAD_X) != 0;
+            bool modDown = false;
+            if (g_modState.kiBarrage.triggerCombo == 0)      modDown = (xs.Gamepad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0;
+            else if (g_modState.kiBarrage.triggerCombo == 1) modDown = (xs.Gamepad.bLeftTrigger > 45);
+            else                                             modDown = (xs.Gamepad.bRightTrigger > 45);
+            if (sqDown && modDown) { comboHeld = true; break; }
+        }
+    }
+
+    if (comboHeld) {
+        g_kiBarrageHoldSec += deltaSec;
+        float frac = (g_modState.kiBarrage.rampTimeSec > 0.05f) ? (g_kiBarrageHoldSec / g_modState.kiBarrage.rampTimeSec) : 1.0f;
+        if (frac > 1.0f) frac = 1.0f;
+        float mult = 1.0f + frac * (g_modState.kiBarrage.maxSpeedMult - 1.0f);
+        g_modState.kiBarrage.currentMult = mult;
+        if (g_montageRateOff) {
+            for (const auto& km : g_cachedKiMontages) {
+                SafeWriteF32(km.obj + g_montageRateOff, km.origRate * mult);
+            }
+        }
+    } else if (g_kiBarrageHoldSec > 0.0f) {
+        g_kiBarrageHoldSec = 0.0f;
+        g_modState.kiBarrage.currentMult = 1.0f;
+        if (g_montageRateOff) {
+            for (const auto& km : g_cachedKiMontages) {
+                SafeWriteF32(km.obj + g_montageRateOff, km.origRate);
+            }
+        }
+    }
+}
+
+// ==================== v9.2 TRUE ENEMY HP MULTIPLIER (FULL PLAYER DAMAGE!) ====================
+static void RefreshEnemyHpBuffRows() {
+    g_cachedEnemyHpBuffAddrs.clear();
+    if (!g_status.gObjectsAddr || !g_status.gNamesAddr) return;
+    ForEachUObject([&](uintptr_t obj) {
+        if (GetUObjectClassName(obj) != "DataTable") return;
+        if (GetUObjectName(obj) != "BuffTable") return;
+        uintptr_t mapData = 0; int32_t mapNum = 0;
+        if (!SafeReadDataTableRowMapPOD(obj, &mapData, &mapNum)) return;
+        for (int32_t i = 0; i < mapNum; ++i) {
+            int32_t keyId = 0; uintptr_t rowPtr = 0;
+            uintptr_t elemAddr = mapData + static_cast<size_t>(i) * 0x18;
+            if (!SafeReadI32(elemAddr, &keyId) || !SafeReadPtr(elemAddr + 8, &rowPtr)) continue;
+            if (!FastValidPtr(rowPtr)) continue;
+            std::string rName = ReadFName(keyId);
+            if (rName == "MODE_EASY_EN_HP_DMG" || rName == "MODE_NORMAL_EN_HP_DMG" || rName == "MODE_HARD_EN_HP_DMG") {
+                // Buff (+0x8) -> Status (+0x30) -> HitPoint double (+0x0) = rowPtr + 0x38
+                uintptr_t hpAddr = rowPtr + g_buffStructOff + 0x30;
+                double curD = 0.0;
+                if (SafeReadF64(hpAddr, &curD)) {
+                    if (g_origEnemyHpBuffMap.find(hpAddr) == g_origEnemyHpBuffMap.end()) {
+                        g_origEnemyHpBuffMap[hpAddr] = curD;
+                    }
+                    g_cachedEnemyHpBuffAddrs.push_back(hpAddr);
+                }
+            }
+        }
+    });
+}
+
+static void ScaleLiveEnemyHealthComp(uintptr_t enemyActor, float mult) {
+    if (!FastValidPtr(enemyActor) || enemyActor == g_playerPawn) return;
+    auto it = g_scaledEnemyHpActors.find(enemyActor);
+    if (it != g_scaledEnemyHpActors.end() && std::fabs(it->second - mult) < 0.05f) return;
+
+    uintptr_t hpComp = 0;
+    if (!SafeReadPtr(enemyActor + OFF_CHAR_HEALTH_CMP, &hpComp) || !FastValidPtr(hpComp)) return;
+
+    float prevMul = (it != g_scaledEnemyHpActors.end()) ? it->second : 1.0f;
+    double ratio = static_cast<double>(mult) / static_cast<double>(prevMul);
+
+    // Scan CharacterHealthComponent for an adjacent equal (CurHP == MaxHP) double pair in [1000 .. 5e8]
+    for (size_t off = 0xF0; off <= 0x220; off += 8) {
+        double v0 = 0.0, v1 = 0.0;
+        if (SafeReadF64(hpComp + off, &v0) && SafeReadF64(hpComp + off + 8, &v1)) {
+            if (v0 >= 1000.0 && v0 <= 500000000.0 && std::fabs(v0 - v1) < 1.0) {
+                SafeWriteF64(hpComp + off,     v0 * ratio);
+                SafeWriteF64(hpComp + off + 8, v1 * ratio);
+                g_scaledEnemyHpActors[enemyActor] = mult;
+                g_modState.scaledEnemyCount = static_cast<int>(g_scaledEnemyHpActors.size());
+                return;
+            }
+        }
+    }
+    // Fallback: adjacent equal float pair in [1000 .. 5e8]
+    for (size_t off = 0xF0; off <= 0x220; off += 4) {
+        float v0 = 0.0f, v1 = 0.0f;
+        if (SafeReadF32(hpComp + off, &v0) && SafeReadF32(hpComp + off + 4, &v1)) {
+            if (v0 >= 1000.0f && v0 <= 500000000.0f && std::fabs(v0 - v1) < 1.0f) {
+                SafeWriteF32(hpComp + off,     v0 * static_cast<float>(ratio));
+                SafeWriteF32(hpComp + off + 4, v1 * static_cast<float>(ratio));
+                g_scaledEnemyHpActors[enemyActor] = mult;
+                g_modState.scaledEnemyCount = static_cast<int>(g_scaledEnemyHpActors.size());
+                return;
+            }
+        }
+    }
+}
+
+static void UpdateEnemyHpMultiplier(float deltaSec) {
+    bool active = (std::fabs(g_modState.enemyHpMult - 1.0f) > 0.01f);
+    if (!active && std::fabs(g_lastEnemyHpMult - 1.0f) <= 0.01f) return;
+
+    g_enemyHpTimer -= deltaSec;
+    if (g_enemyHpTimer <= 0.0f || std::fabs(g_modState.enemyHpMult - g_lastEnemyHpMult) > 0.05f) {
+        g_enemyHpTimer = 2.0f;
+        if (g_cachedEnemyHpBuffAddrs.empty()) RefreshEnemyHpBuffRows();
+
+        // 1) Patch BuffTable enemy HP bonus for upcoming battles
+        double addBonus = (g_modState.enemyHpMult > 1.01f) ? (static_cast<double>(g_modState.enemyHpMult) - 1.0) : 0.0;
+        for (uintptr_t addr : g_cachedEnemyHpBuffAddrs) {
+            SafeWriteF64(addr, g_origEnemyHpBuffMap[addr] + addBonus);
+        }
+
+        // 2) Scale locked-on enemy's live CharacterHealthComponent if at full HP
+        if (g_playerPawn) {
+            uintptr_t targetEnemy = 0;
+            if (SafeReadPtr(g_playerPawn + OFF_CHAR_TARGET_PTR, &targetEnemy) && FastValidPtr(targetEnemy)) {
+                ScaleLiveEnemyHealthComp(targetEnemy, g_modState.enemyHpMult);
+            }
+        }
+        g_lastEnemyHpMult = g_modState.enemyHpMult;
+    }
+}
+
+// ==================== v9.2 FULL-KI -> SURGE CHARGE & EXTENDED / PERMANENT SURGE ====================
+static void UpdateSurgePower(float deltaSec) {
+    if (!g_modState.surge.fullKiToSurge && !g_modState.surge.extendedSurge && !g_modState.surge.permanentSurge) return;
+    if (!g_playerPawn) return;
+
+    uintptr_t sparkComp = 0;
+    if (!SafeReadPtr(g_playerPawn + OFF_CHAR_SPARKING_CMP, &sparkComp) || !FastValidPtr(sparkComp)) return;
+
+    if (sparkComp != g_lastSparkComp) {
+        g_lastSparkComp = sparkComp;
+        g_sparkHasSnap = false;
+        g_sparkLastVal = -1.0f;
+    }
+
+    // Auto-detect the exact live SparkingGauge float inside ATCharacterSparkingComponent [+0xF8 .. +0x234]
+    if (g_sparkGaugeOff == 0) {
+        if (!g_sparkHasSnap) {
+            for (int i = 0; i < 80; ++i) {
+                float v = 0.0f;
+                SafeReadF32(sparkComp + 0xF8 + static_cast<size_t>(i) * 4, &v);
+                g_sparkPrevSnap[i] = v;
+            }
+            g_sparkHasSnap = true;
+            return;
+        }
+        for (int i = 0; i < 80; ++i) {
+            size_t off = 0xF8 + static_cast<size_t>(i) * 4;
+            if (off == 0x160 || off == 0x164) continue; // RequestedFormChangingSkillId FName
+            float v = 0.0f;
+            if (!SafeReadF32(sparkComp + off, &v)) continue;
+            float prev = g_sparkPrevSnap[i];
+            g_sparkPrevSnap[i] = v;
+            float diff = std::fabs(v - prev);
+            if (diff > 0.005f && diff < 35.0f && v >= 0.0f && v <= 105.0f && prev >= 0.0f && prev <= 105.0f) {
+                g_sparkGaugeOff = off;
+                g_sparkGaugeMax = (v > 1.5f || prev > 1.5f) ? 100.0f : 1.0f;
+                g_sparkLastVal  = v;
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "LOCKED (+0x%X, max=%.0f)", static_cast<unsigned>(off), g_sparkGaugeMax);
+                g_modState.surge.gaugeStatus = buf;
+                BootLog::Write(std::string("Surge Gauge auto-locked: ") + buf);
+                break;
+            }
+        }
+        return;
+    }
+
+    float curVal = 0.0f;
+    if (!SafeReadF32(sparkComp + g_sparkGaugeOff, &curVal)) return;
+    if (curVal < 0.0f || curVal > g_sparkGaugeMax * 2.0f) return;
+
+    // 1) Hold Ki Charge (Y / Triangle) builds Surge bar!
+    if (g_modState.surge.fullKiToSurge) {
+        bool chargeHeld = false;
+        for (DWORD i = 0; i < 4; ++i) {
+            XINPUT_STATE xs{};
+            if (XInputProxy::GetStateDirect(i, &xs) == ERROR_SUCCESS) {
+                if (xs.Gamepad.wButtons & XINPUT_GAMEPAD_Y) { chargeHeld = true; break; }
+            }
+        }
+        if (chargeHeld && curVal < g_sparkGaugeMax) {
+            float scale = (g_sparkGaugeMax <= 1.5f) ? 0.01f : 1.0f;
+            curVal += g_modState.surge.surgeChargeRate * scale * deltaSec;
+            if (curVal > g_sparkGaugeMax) curVal = g_sparkGaugeMax;
+            SafeWriteF32(sparkComp + g_sparkGaugeOff, curVal);
+            g_sparkLastVal = curVal;
+            return;
+        }
+    }
+
+    // 2) Extended / Permanent Surge (slow or freeze drain while Surge is active!)
+    if (g_sparkLastVal >= 0.0f && curVal < g_sparkLastVal && (g_sparkLastVal - curVal) < g_sparkGaugeMax * 0.25f) {
+        if (g_modState.surge.permanentSurge) {
+            curVal = g_sparkGaugeMax;
+            SafeWriteF32(sparkComp + g_sparkGaugeOff, curVal);
+        } else if (g_modState.surge.extendedSurge && g_modState.surge.surgeDurationMul > 1.05f) {
+            float drain = g_sparkLastVal - curVal;
+            float refund = drain * (1.0f - (1.0f / g_modState.surge.surgeDurationMul));
+            curVal += refund;
+            if (curVal > g_sparkGaugeMax) curVal = g_sparkGaugeMax;
+            SafeWriteF32(sparkComp + g_sparkGaugeOff, curVal);
+        }
+    }
+    g_sparkLastVal = curVal;
+}
+
 // ==================== v9.1 NATIVE PERFECT BLOCK / PARRY SYSTEM ====================
 static void RefreshGuardObjects() {
     g_cachedGuardObjs.clear();
@@ -1499,7 +1885,7 @@ void DumpScoutLog(const std::string& logPath) {
 
     std::ofstream out(logPath);
     if (!out) return;
-    out << "=== Kakarot Mod Menu UE4.21 Scout Log (v9.1) ===\n";
+    out << "=== Kakarot Mod Menu UE4.21 Scout Log (v9.2) ===\n";
     out << std::hex << std::uppercase;
     out << "ModuleBase      : 0x" << g_status.moduleBase << "\n";
     out << "GWorld          : 0x" << g_status.gWorldAddr << "\n";
@@ -1564,6 +1950,38 @@ void DumpScoutLog(const std::string& logPath) {
         for (const auto& s : compFuncs) out << "  " << s << "\n";
         out << "\n=== [C] ACTIVE CHARACTER PARTICLE SYSTEM COMPONENTS (" << enemyPsc.size() << ") ===\n";
         for (const auto& s : enemyPsc) out << "  " << s << "\n";
+    } else if (g_status.gNamesAddr && g_gobjectsPtr && logPath.find("GAUGES") != std::string::npos) {
+        auto dumpCompMem = [&](const char* label, uintptr_t comp) {
+            out << "\n=== " << label << " (0x" << std::hex << comp << std::dec << ") ===\n";
+            if (!FastValidPtr(comp)) { out << "  (null)\n"; return; }
+            for (size_t off = 0xE0; off <= 0x240; off += 4) {
+                float fv = 0.0f;
+                if (SafeReadF32(comp + off, &fv) && std::isfinite(fv) && std::fabs(fv) > 0.001f && std::fabs(fv) < 1e9f) {
+                    out << "  +0x" << std::hex << off << std::dec << " float=" << fv;
+                    if ((off & 7) == 0) {
+                        double dv = 0.0;
+                        if (SafeReadF64(comp + off, &dv) && std::isfinite(dv) && std::fabs(dv) > 0.001 && std::fabs(dv) < 1e10) {
+                            out << "  double=" << dv;
+                        }
+                    }
+                    out << "\n";
+                }
+            }
+        };
+        if (g_playerPawn) {
+            uintptr_t sc = 0, hc = 0, stc = 0, te = 0, ehc = 0;
+            SafeReadPtr(g_playerPawn + OFF_CHAR_SPARKING_CMP, &sc);
+            SafeReadPtr(g_playerPawn + OFF_CHAR_HEALTH_CMP,   &hc);
+            SafeReadPtr(g_playerPawn + OFF_CHAR_STATUS_CMP,   &stc);
+            SafeReadPtr(g_playerPawn + OFF_CHAR_TARGET_PTR,   &te);
+            dumpCompMem("Player::SparkingComponent", sc);
+            dumpCompMem("Player::CharacterHealthComponent", hc);
+            dumpCompMem("Player::StatusCmp", stc);
+            if (FastValidPtr(te) && te != g_playerPawn) {
+                SafeReadPtr(te + OFF_CHAR_HEALTH_CMP, &ehc);
+                dumpCompMem("TargetEnemy::CharacterHealthComponent", ehc);
+            }
+        }
     } else if (g_status.gNamesAddr && g_gobjectsPtr && isMega) {
         out << "\n=== ACTIVE BATTLE FIGHTERS (" << g_activeBattleChars.size() << ") ===\n";
         for (const auto& s : g_activeBattleChars) out << "  " << s << "\n";
@@ -1582,7 +2000,7 @@ void TickRuntime(float deltaSec, float totalSec) {
             g_gnamesRetryTimer = 1.5f;
             if (ScanDataSectionForGNames()) {
                 int found = (g_status.gWorldAddr ? 1 : 0) + (g_status.gObjectsAddr ? 1 : 0) + (g_status.gNamesAddr ? 1 : 0);
-                g_status.statusMsg = "v9.1 Ready (" + std::to_string(found) + "/3 globals verified)!";
+                g_status.statusMsg = "v9.2 Ready (" + std::to_string(found) + "/3 globals verified)!";
                 BootLog::Write("Late GNames lock succeeded! " + g_status.statusMsg);
                 g_modState.cacheDirty = true;
             }
@@ -1642,6 +2060,10 @@ void TickRuntime(float deltaSec, float totalSec) {
     }
 
     UpdatePerfectParry(deltaSec);
+    UpdateVanishRecovery(deltaSec);
+    UpdateKiBarrage(deltaSec);
+    UpdateEnemyHpMultiplier(deltaSec);
+    UpdateSurgePower(deltaSec);
     UpdateSlowMoAndCombat(deltaSec);
     UpdateLiveFireAura(deltaSec);
     UpdateOutfitStudio(deltaSec);
